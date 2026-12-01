@@ -8,6 +8,7 @@ import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Component;
 import org.springframework.web.filter.OncePerRequestFilter;
 
+import ajudavcapi.domain.entity.UserEntity;
 import ajudavcapi.domain.repository.UserRepository;
 import ajudavcapi.service.TokenService;
 import jakarta.servlet.FilterChain;
@@ -37,7 +38,7 @@ public class SecurityFilter extends OncePerRequestFilter {
                     var userOptional = userRepository.findByEmail(subject);
 
                     if (userOptional.isPresent()) {
-                        UserDetails user = userOptional.get();
+                        UserEntity user = userOptional.get();
                         var authentication = new UsernamePasswordAuthenticationToken(user, null, user.getAuthorities());
 
                         SecurityContextHolder.getContext().setAuthentication(authentication);
