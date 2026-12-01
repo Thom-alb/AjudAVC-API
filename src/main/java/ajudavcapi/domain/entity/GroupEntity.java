@@ -49,7 +49,7 @@ public class GroupEntity {
      * Ao persistir o grupo, o Hibernate persiste o paciente ANTES (para obter o id
      * da FK) e, em cascata, seus AVCs e doenças.
      */
-    @OneToOne(fetch = FetchType.LAZY, cascade = CascadeType.ALL, orphanRemoval = true)
+    @OneToOne(fetch = FetchType.EAGER, cascade = CascadeType.ALL, orphanRemoval = true)
     @JoinColumn(name = "patient_id", unique = true)
     private PatientEntity patient;
 
