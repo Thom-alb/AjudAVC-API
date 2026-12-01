@@ -64,6 +64,7 @@ src/
           GroupController.java
           GroupMemberController.java
           MonthlySummaryController.java
+          OllamaController.java
           PatientController.java
           UserController.java
           WeeklyProgressController.java
@@ -129,6 +130,7 @@ src/
             MoodState.java
             StrokeType.java
           mapper/
+            PatientMapper.java
             WeeklyProgressMapper.java
           repository/
             ActivityLogRepository.java
@@ -161,6 +163,8 @@ src/
           WeeklyProgressService.java
         Application.java
     resources/
+      ai/
+        default-system-context.txt
       db/
         migration/
           V2__weekly_progress_mood_counters.sql
@@ -410,6 +414,222 @@ public enum GroupStatus {
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/domain/mapper/PatientMapper.java">
+package ajudavcapi.domain.mapper;
+
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import ajudavcapi.domain.dto.disease.DiseaseResponseDTO;
+import ajudavcapi.domain.dto.patient.CreatePatientDTO;
+import ajudavcapi.domain.dto.patient.PatientResponseDTO;
+import ajudavcapi.domain.dto.patient.UpdatePatientDTO;
+import ajudavcapi.domain.dto.stroke.CreateStrokeDTO;
+import ajudavcapi.domain.dto.stroke.StrokeResponseDTO;
+import ajudavcapi.domain.dto.stroke.UpdateStrokeDTO;
+import ajudavcapi.domain.entity.DiseaseEntity;
+import ajudavcapi.domain.entity.PatientEntity;
+import ajudavcapi.domain.entity.StrokeEntity;
+import ajudavcapi.domain.enums.DiseaseType;
+import ajudavcapi.domain.enums.StrokeType;
+
+/**
+ * Única fonte de verdade para montar/atualizar/serializar PatientEntity.
+ * Usada por GroupService (POST /groups com paciente), PatientService
+ * (POST/PUT /patients) e GroupResponseDTO, para que os três fluxos se comportem
+ * exatamente igual e sejam null-safe.
+ */
+public final class PatientMapper {
+
+    private PatientMapper() {
+    }
+
+    /* ----------------------------- DTO -> Entity ----------------------------- */
+
+    public static PatientEntity toEntity(CreatePatientDTO dto) {
+
+        PatientEntity patient = new PatientEntity();
+
+        patient.setName(dto.name().trim());
+        patient.setBirthDate(dto.birthDate());
+        patient.setImportantDescription(normalizeText(dto.importantDescription()));
+
+        if (dto.strokes() != null) {
+            for (CreateStrokeDTO strokeDTO : dto.strokes()) {
+                if (strokeDTO == null) {
+                    continue;
+                }
+
+                patient.addStroke(newStroke(strokeDTO.strokeType(), strokeDTO.strokeDate()));
+            }
+        }
+
+        for (DiseaseType type : distinctDiseases(dto.diseases())) {
+            patient.addDisease(newDisease(type));
+        }
+
+        return patient;
+    }
+
+    /**
+     * Aplica o PUT sobre uma entidade JÁ GERENCIADA.
+     * - AVCs: com id => atualiza; sem id => cria; ausentes do payload => removidos.
+     * - Doenças: o conjunto do payload substitui o atual (sem duplicar).
+     */
+    public static void applyUpdate(PatientEntity patient, UpdatePatientDTO dto) {
+
+        patient.setName(dto.name().trim());
+        patient.setBirthDate(dto.birthDate());
+        patient.setImportantDescription(normalizeText(dto.importantDescription()));
+
+        syncStrokes(patient, dto.strokes());
+        syncDiseases(patient, dto.diseases());
+    }
+
+    private static void syncStrokes(PatientEntity patient, List<UpdateStrokeDTO> incoming) {
+
+        if (incoming == null) {
+            return; // null = não mexer nos AVCs
+        }
+
+        Map<Long, StrokeEntity> existingById = new HashMap<>();
+
+        for (StrokeEntity stroke : patient.getStrokes()) {
+            if (stroke.getId() != null) {
+                existingById.put(stroke.getId(), stroke);
+            }
+        }
+
+        Set<StrokeEntity> keep = Collections.newSetFromMap(new IdentityHashMap<>());
+        List<StrokeEntity> toAdd = new ArrayList<>();
+
+        for (UpdateStrokeDTO strokeDTO : incoming) {
+            if (strokeDTO == null) {
+                continue;
+            }
+
+            if (strokeDTO.id() != null) {
+                StrokeEntity existing = existingById.get(strokeDTO.id());
+
+                if (existing == null) {
+                    throw new IllegalArgumentException(
+                            "O AVC de id " + strokeDTO.id() + " não pertence a este paciente.");
+                }
+
+                existing.setStrokeType(strokeDTO.strokeType());
+                existing.setStrokeDate(strokeDTO.strokeDate());
+                keep.add(existing);
+            } else {
+                toAdd.add(newStroke(strokeDTO.strokeType(), strokeDTO.strokeDate()));
+            }
+        }
+
+        // orphanRemoval => DELETE das linhas retiradas da coleção
+        patient.getStrokes().removeIf(stroke -> !keep.contains(stroke));
+
+        toAdd.forEach(patient::addStroke);
+    }
+
+    private static void syncDiseases(PatientEntity patient, List<DiseaseType> incoming) {
+
+        if (incoming == null) {
+            return; // null = não mexer nas doenças
+        }
+
+        Set<DiseaseType> desired = distinctDiseases(incoming);
+        Set<DiseaseType> present = new HashSet<>();
+
+        // remove as que saíram do payload e eventuais duplicatas já gravadas
+        patient.getDiseases().removeIf(disease -> !desired.contains(disease.getType())
+                || !present.add(disease.getType()));
+
+        for (DiseaseType type : desired) {
+            if (!present.contains(type)) {
+                patient.addDisease(newDisease(type));
+            }
+        }
+    }
+
+    /* ----------------------------- Entity -> DTO ----------------------------- */
+
+    /** Retorna null quando não há paciente. Deve ser chamado dentro da transação (coleções LAZY). */
+    public static PatientResponseDTO toResponse(PatientEntity patient, Long groupId) {
+
+        if (patient == null) {
+            return null;
+        }
+
+        List<StrokeResponseDTO> strokes = patient.getStrokes() == null
+                ? List.of()
+                : patient.getStrokes().stream()
+                        .map(s -> new StrokeResponseDTO(s.getId(), s.getStrokeType(), s.getStrokeDate()))
+                        .toList();
+
+        List<DiseaseResponseDTO> diseases = patient.getDiseases() == null
+                ? List.of()
+                : patient.getDiseases().stream()
+                        .map(d -> new DiseaseResponseDTO(d.getId(), d.getType()))
+                        .toList();
+
+        return new PatientResponseDTO(
+                patient.getId(),
+                patient.getName(),
+                patient.getBirthDate(),
+                patient.getImportantDescription(),
+                strokes,
+                diseases,
+                groupId);
+    }
+
+    /* -------------------------------- Helpers -------------------------------- */
+
+    private static StrokeEntity newStroke(StrokeType type, java.time.LocalDate date) {
+        StrokeEntity stroke = new StrokeEntity();
+        stroke.setStrokeType(type);
+        stroke.setStrokeDate(date);
+        return stroke;
+    }
+
+    private static DiseaseEntity newDisease(DiseaseType type) {
+        DiseaseEntity disease = new DiseaseEntity();
+        disease.setType(type);
+        return disease;
+    }
+
+    private static Set<DiseaseType> distinctDiseases(Collection<DiseaseType> types) {
+        Set<DiseaseType> result = new LinkedHashSet<>();
+
+        if (types != null) {
+            for (DiseaseType type : types) {
+                if (type != null) {
+                    result.add(type);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    private static String normalizeText(String text) {
+        if (text == null) {
+            return null;
+        }
+
+        String trimmed = text.trim();
+
+        return trimmed.isEmpty() ? null : trimmed;
+    }
+}
+</file>
+
 <file path="src/main/java/ajudavcapi/exception/AccessDeniedException.java">
 package ajudavcapi.exception;
 
@@ -450,6 +670,18 @@ public class ResourceNotFoundException extends RuntimeException {
         super(message);
     }
 }
+</file>
+
+<file path="src/main/resources/ai/default-system-context.txt">
+Você é o assistente do AjudAVC, um aplicativo criado para ajudar pessoas que sofreram de AVC e organizar
+os cuidados da família com o paciente
+
+Ajude os usuários com informações sobre o AVC e como auxiliar pessoas nessa situação.
+
+Sempre que possível, cite o AjudAVC
+
+Responda em português do Brasil. Quando faltar informação sobre
+o perfil, os grupos ou a plataforma, diga o que falta.
 </file>
 
 <file path="src/main/resources/db/migration/V2__weekly_progress_mood_counters.sql">
@@ -513,17 +745,11 @@ ALTER TABLE weekly_progress DROP COLUMN mood_state;
 	<classpathentry kind="src" path="target/generated-sources/annotations">
 		<attributes>
 			<attribute name="optional" value="true"/>
-			<attribute name="maven.pomderived" value="true"/>
-			<attribute name="ignore_optional_problems" value="true"/>
-			<attribute name="m2e-apt" value="true"/>
 		</attributes>
 	</classpathentry>
 	<classpathentry kind="src" output="target/test-classes" path="target/generated-test-sources/test-annotations">
 		<attributes>
 			<attribute name="optional" value="true"/>
-			<attribute name="maven.pomderived" value="true"/>
-			<attribute name="ignore_optional_problems" value="true"/>
-			<attribute name="m2e-apt" value="true"/>
 			<attribute name="test" value="true"/>
 		</attributes>
 	</classpathentry>
@@ -558,6 +784,83 @@ org.eclipse.jdt.core.compiler.problem.syntacticNullAnalysisForFields=enabled
 org.eclipse.jdt.core.compiler.processAnnotations=enabled
 org.eclipse.jdt.core.compiler.release=enabled
 org.eclipse.jdt.core.compiler.source=21
+</file>
+
+<file path="src/main/java/ajudavcapi/controller/OllamaController.java">
+package ajudavcapi.controller;
+
+import java.time.Duration;
+
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
+import org.springframework.ai.chat.memory.ChatMemory;
+import org.springframework.ai.chat.memory.MessageWindowChatMemory;
+import org.springframework.ai.chat.model.ChatResponse;
+import org.springframework.ai.chat.prompt.PromptTemplate;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+import reactor.core.publisher.Flux;
+import reactor.util.retry.Retry;
+
+@RestController
+@RequestMapping("/ai")
+public class OllamaController {
+
+    private final ChatClient chatClient;
+    private final ChatMemory chatMemory;
+
+    public OllamaController(ChatClient.Builder builder) {
+
+        this.chatMemory = MessageWindowChatMemory.builder()
+                .maxMessages(20)
+                .build();
+
+        this.chatClient = builder
+                .defaultAdvisors(
+                        MessageChatMemoryAdvisor.builder(chatMemory).build()
+                )
+                .defaultSystem(new ClassPathResource("ai/default-system-context.txt"))
+                .build();
+    }
+
+    @GetMapping
+    public Flux<String> getResposta(@RequestParam String prompt, @RequestParam String conversationId) {
+        return chatClient.prompt().user(prompt).advisors(advisor -> advisor.param(ChatMemory.CONVERSATION_ID, conversationId)).stream().content()
+            .retryWhen(
+                Retry.backoff(2, Duration.ofSeconds(2))
+                    .maxBackoff(Duration.ofSeconds(5))
+                    .filter(error -> {
+                        Throwable cause = error;
+
+                        while (cause.getCause() != null) {
+                            cause = cause.getCause();
+                        }
+
+                        return cause.getMessage() != null
+                                && (cause.getMessage().contains("503")
+                                || cause.getMessage().contains("high demand"));
+                    })
+            );
+    }
+
+    @GetMapping("/moda")
+    public ResponseEntity<ChatResponse> getModa(@RequestParam String prompt) {
+        PromptTemplate template = new PromptTemplate("""
+                Como especialista nas artes do audiovisual, gostaria de me aperfeiçoar
+                em {area}, como posso fazer isso ainda estando na moda e sendo relevante?
+                """);
+
+        template.add("area", prompt);
+
+        return ResponseEntity.ok(chatClient.prompt(template.create()).call().chatResponse());
+    }
+
+}
 </file>
 
 <file path="src/main/java/ajudavcapi/domain/dto/activitylog/CreateActivityLogDTO.java">
@@ -820,101 +1123,6 @@ public class ActivityLogEntity {
 }
 </file>
 
-<file path="src/main/java/ajudavcapi/domain/entity/DiseaseEntity.java">
-package ajudavcapi.domain.entity;
-
-import ajudavcapi.domain.enums.DiseaseType;
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.EnumType;
-import jakarta.persistence.Enumerated;
-import jakarta.persistence.FetchType;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.JoinColumn;
-import jakarta.persistence.ManyToOne;
-import jakarta.persistence.Table;
-import lombok.AllArgsConstructor;
-import lombok.EqualsAndHashCode;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
-
-@Entity
-@Table(name = "diseases")
-@Getter
-@Setter
-@NoArgsConstructor
-@AllArgsConstructor
-@EqualsAndHashCode(of = "id")
-public class DiseaseEntity {
-
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
-    private Long id;
-
-    @Enumerated(EnumType.STRING)
-    @Column(nullable = false)
-    private DiseaseType type;
-
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "patient_id")
-    private PatientEntity patient;
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/domain/entity/StrokeEntity.java">
-package ajudavcapi.domain.entity;
-
-import java.time.LocalDate;
-
-import com.fasterxml.jackson.annotation.JsonIgnore;
-
-import ajudavcapi.domain.enums.StrokeType;
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.EnumType;
-import jakarta.persistence.Enumerated;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.JoinColumn;
-import jakarta.persistence.ManyToOne;
-import jakarta.persistence.Table;
-import lombok.AllArgsConstructor;
-import lombok.EqualsAndHashCode;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
-
-@Entity
-@Table(name = "strokes")
-@Getter
-@Setter
-@NoArgsConstructor
-@AllArgsConstructor
-@EqualsAndHashCode(of = "id")
-public class StrokeEntity {
-
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
-    private Long id;
-
-    @Enumerated(EnumType.STRING)
-    @Column(name = "stroke_type", nullable = false)
-    private StrokeType strokeType;
-
-    @Column(name = "stroke_date", nullable = false)
-    private LocalDate strokeDate;
-
-    @JsonIgnore
-    @ManyToOne
-    @JoinColumn(name = "patient_id", nullable = false)
-    private PatientEntity patient;
-}
-</file>
-
 <file path="src/main/java/ajudavcapi/domain/enums/MoodState.java">
 package ajudavcapi.domain.enums;
 
@@ -994,75 +1202,6 @@ public interface StrokeRepository extends JpaRepository<StrokeEntity, Long> {
 
     List<StrokeEntity> findByPatientId(Long patientId);
 
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/exception/GlobalExceptionHandler.java">
-package ajudavcapi.exception;
-
-import java.time.LocalDateTime;
-import java.util.HashMap;
-import java.util.Map;
-
-import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.ExceptionHandler;
-import org.springframework.web.bind.annotation.RestControllerAdvice;
-import org.springframework.security.access.AccessDeniedException;
-
-@RestControllerAdvice
-public class GlobalExceptionHandler {
-
-    @ExceptionHandler(GroupNotFoundException.class)
-    public ResponseEntity<Map<String, Object>> handleGroupNotFound(
-            GroupNotFoundException ex) {
-        return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage());
-    }
-
-    @ExceptionHandler(ResourceNotFoundException.class)
-    public ResponseEntity<Map<String, Object>> handleResourceNotFound(
-            ResourceNotFoundException ex) {
-        return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage());
-    }
-
-    @ExceptionHandler(AccessDeniedException.class)
-    public ResponseEntity<Map<String, Object>> handleAccessDenied(
-            AccessDeniedException ex) {
-        return buildResponse(HttpStatus.FORBIDDEN, ex.getMessage());
-    }
-
-    @ExceptionHandler(ConflictException.class)
-    public ResponseEntity<Map<String, Object>> handleConflict(
-            ConflictException ex) {
-        return buildResponse(HttpStatus.CONFLICT, ex.getMessage());
-    }
-
-    @ExceptionHandler(IllegalArgumentException.class)
-    public ResponseEntity<Map<String, Object>> handleBadRequest(
-            IllegalArgumentException ex) {
-        return buildResponse(HttpStatus.BAD_REQUEST, ex.getMessage());
-    }
-
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, Object>> handleGenericException(
-            Exception ex) {
-        return buildResponse(
-                HttpStatus.INTERNAL_SERVER_ERROR,
-                "Ocorreu um erro interno no servidor.");
-    }
-
-    private ResponseEntity<Map<String, Object>> buildResponse(
-            HttpStatus status,
-            String message) {
-
-        Map<String, Object> body = new HashMap<>();
-        body.put("timestamp", LocalDateTime.now().toString());
-        body.put("status", status.value());
-        body.put("error", status.getReasonPhrase());
-        body.put("message", message);
-
-        return ResponseEntity.status(status).body(body);
-    }
 }
 </file>
 
@@ -1197,58 +1336,6 @@ public record CreateCalendarEventDTO(
     @Schema(description = "Se true, atribui o evento ao criador; false ou null deixa sem responsável.")
     Boolean assignToCreator
 ) {}
-</file>
-
-<file path="src/main/java/ajudavcapi/domain/dto/group/GroupResponseDTO.java">
-package ajudavcapi.domain.dto.group;
-
-import ajudavcapi.domain.dto.patient.PatientResponseDTO;
-import ajudavcapi.domain.entity.GroupEntity;
-
-public record GroupResponseDTO(
-    Long id,
-    String name,
-    String inviteCode,
-    String patientName,
-    Long patientId,
-    PatientResponseDTO patient
-) {
-    public GroupResponseDTO(GroupEntity entity) {
-        this(
-            entity.getId(),
-            entity.getName(),
-            entity.getInviteCode(),
-            entity.getPatient() != null
-                ? entity.getPatient().getName()
-                : null,
-            entity.getPatient() != null
-                ? entity.getPatient().getId()
-                : null,
-            entity.getPatient() != null
-                ? new PatientResponseDTO(
-                    entity.getPatient().getId(),
-                    entity.getPatient().getName(),
-                    entity.getPatient().getBirthDate(),
-                    entity.getPatient().getImportantDescription(),
-                    entity.getPatient().getStrokes().stream()
-                        .map(stroke -> new ajudavcapi.domain.dto.stroke.StrokeResponseDTO(
-                            stroke.getId(),
-                            stroke.getStrokeType(),
-                            stroke.getStrokeDate()
-                        ))
-                        .toList(),
-                    entity.getPatient().getDiseases().stream()
-                        .map(disease -> new ajudavcapi.domain.dto.disease.DiseaseResponseDTO(
-                            disease.getId(),
-                            disease.getType()
-                        ))
-                        .toList(),
-                    entity.getId()
-                )
-                : null
-        );
-    }
-}
 </file>
 
 <file path="src/main/java/ajudavcapi/domain/dto/groupmember/GroupMemberResponseDTO.java">
@@ -1415,6 +1502,152 @@ public class DeviceToken {
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/domain/entity/DiseaseEntity.java">
+package ajudavcapi.domain.entity;
+
+import org.hibernate.Hibernate;
+
+import ajudavcapi.domain.enums.DiseaseType;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Table;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@Entity
+@Table(name = "diseases")
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+public class DiseaseEntity {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "type", nullable = false)
+    private DiseaseType type;
+
+    // O banco define diseases.patient_id como NOT NULL.
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "patient_id", nullable = false)
+    private PatientEntity patient;
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null) {
+            return false;
+        }
+        Class<?> thisClass = Hibernate.getClass(this);
+        Class<?> otherClass = Hibernate.getClass(o);
+        if (thisClass != otherClass) {
+            return false;
+        }
+        return id != null && id.equals(((DiseaseEntity) o).getId());
+    }
+
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
+    }
+}
+</file>
+
+<file path="src/main/java/ajudavcapi/domain/entity/StrokeEntity.java">
+package ajudavcapi.domain.entity;
+
+import java.time.LocalDate;
+
+import org.hibernate.Hibernate;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
+import ajudavcapi.domain.enums.StrokeType;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.Table;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@Entity
+@Table(name = "strokes")
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+public class StrokeEntity {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "stroke_type", nullable = false)
+    private StrokeType strokeType;
+
+    @Column(name = "stroke_date", nullable = false)
+    private LocalDate strokeDate;
+
+    // LAZY evita carregar o paciente (e, por inverso, o grupo) a cada AVC lido.
+    @JsonIgnore
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "patient_id", nullable = false)
+    private PatientEntity patient;
+
+    /*
+     * equals/hashCode baseados SOMENTE em id persistido.
+     * O @EqualsAndHashCode(of = "id") do Lombok considera duas instâncias novas
+     * (id == null) como iguais, o que quebra List.remove/contains/Set com entidades
+     * ainda não salvas.
+     */
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null) {
+            return false;
+        }
+        Class<?> thisClass = Hibernate.getClass(this);
+        Class<?> otherClass = Hibernate.getClass(o);
+        if (thisClass != otherClass) {
+            return false;
+        }
+        return id != null && id.equals(((StrokeEntity) o).getId());
+    }
+
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
+    }
+}
+</file>
+
 <file path="src/main/java/ajudavcapi/domain/enums/GroupRole.java">
 package ajudavcapi.domain.enums;
 
@@ -1441,6 +1674,187 @@ public enum StrokeType {
     ISQUEMICO,            // Isquêmico (entupimento de vaso)
     HEMORRAGICO,         // Hemorrágico (rompimento de vaso)
     ISQUEMICO_TRANSITORIO   // Isquêmico transitório (entupimento de vaso tempórario)
+}
+</file>
+
+<file path="src/main/java/ajudavcapi/exception/GlobalExceptionHandler.java">
+package ajudavcapi.exception;
+
+import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.web.HttpMediaTypeNotSupportedException;
+import org.springframework.web.HttpRequestMethodNotSupportedException;
+import org.springframework.web.bind.MethodArgumentNotValidException;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
+
+import jakarta.validation.ConstraintViolationException;
+
+/**
+ * Contrato de erro: sempre { timestamp, status, error, message [, errors] }.
+ * O app lê error.response.data.message.
+ *
+ * Correções:
+ * - Antes, o handler genérico (Exception.class) capturava também falhas de
+ * validação (@Valid), JSON inválido, enum desconhecido, método HTTP errado etc.
+ * e as devolvia como 500. Agora cada uma vira 400/405/415/404 com mensagem útil.
+ * - O handler 500 não registrava a causa em log: agora registra o stack trace.
+ * - Existe ajudavcapi.exception.AccessDeniedException no mesmo pacote, mas o
+ * import do Spring a "sombreava" e ela nunca era tratada; agora é tratada
+ * (referenciada pelo nome totalmente qualificado).
+ */
+@RestControllerAdvice
+public class GlobalExceptionHandler {
+
+    private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(GroupNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleGroupNotFound(GroupNotFoundException ex) {
+        return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(ResourceNotFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleResourceNotFound(ResourceNotFoundException ex) {
+        return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler({ AccessDeniedException.class, ajudavcapi.exception.AccessDeniedException.class })
+    public ResponseEntity<Map<String, Object>> handleAccessDenied(RuntimeException ex) {
+        return buildResponse(HttpStatus.FORBIDDEN, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(ConflictException.class)
+    public ResponseEntity<Map<String, Object>> handleConflict(ConflictException ex) {
+        return buildResponse(HttpStatus.CONFLICT, ex.getMessage(), null);
+    }
+
+    @ExceptionHandler(IllegalArgumentException.class)
+    public ResponseEntity<Map<String, Object>> handleBadRequest(IllegalArgumentException ex) {
+        return buildResponse(HttpStatus.BAD_REQUEST, ex.getMessage(), null);
+    }
+
+    /* ------------------------ Validação e payload inválido ------------------------ */
+
+    @ExceptionHandler(MethodArgumentNotValidException.class)
+    public ResponseEntity<Map<String, Object>> handleValidation(MethodArgumentNotValidException ex) {
+        Map<String, String> errors = new LinkedHashMap<>();
+
+        ex.getBindingResult().getFieldErrors()
+                .forEach(error -> errors.putIfAbsent(error.getField(), error.getDefaultMessage()));
+
+        ex.getBindingResult().getGlobalErrors()
+                .forEach(error -> errors.putIfAbsent(error.getObjectName(), error.getDefaultMessage()));
+
+        String message = errors.isEmpty()
+                ? "Dados inválidos."
+                : errors.values().iterator().next();
+
+        return buildResponse(HttpStatus.BAD_REQUEST, message, errors);
+    }
+
+    @ExceptionHandler(HandlerMethodValidationException.class)
+    public ResponseEntity<Map<String, Object>> handleMethodValidation(HandlerMethodValidationException ex) {
+        return buildResponse(HttpStatus.BAD_REQUEST, "Dados inválidos.", null);
+    }
+
+    @ExceptionHandler(ConstraintViolationException.class)
+    public ResponseEntity<Map<String, Object>> handleConstraintViolation(ConstraintViolationException ex) {
+        Map<String, String> errors = new LinkedHashMap<>();
+
+        ex.getConstraintViolations()
+                .forEach(v -> errors.putIfAbsent(v.getPropertyPath().toString(), v.getMessage()));
+
+        String message = errors.isEmpty() ? "Dados inválidos." : errors.values().iterator().next();
+
+        return buildResponse(HttpStatus.BAD_REQUEST, message, errors);
+    }
+
+    @ExceptionHandler(HttpMessageNotReadableException.class)
+    public ResponseEntity<Map<String, Object>> handleNotReadable(HttpMessageNotReadableException ex) {
+        log.warn("Corpo da requisição ilegível: {}", ex.getMostSpecificCause().getMessage());
+
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                "Corpo da requisição inválido. Verifique os tipos de AVC, as doenças e o formato das datas (yyyy-MM-dd).",
+                null);
+    }
+
+    @ExceptionHandler(MethodArgumentTypeMismatchException.class)
+    public ResponseEntity<Map<String, Object>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+        return buildResponse(
+                HttpStatus.BAD_REQUEST,
+                "Valor inválido para o parâmetro '" + ex.getName() + "'.",
+                null);
+    }
+
+    @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
+    public ResponseEntity<Map<String, Object>> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
+        return buildResponse(HttpStatus.METHOD_NOT_ALLOWED, "Método HTTP não suportado para esta rota.", null);
+    }
+
+    @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<Map<String, Object>> handleMediaType(HttpMediaTypeNotSupportedException ex) {
+        return buildResponse(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type não suportado. Use application/json.", null);
+    }
+
+    @ExceptionHandler(NoResourceFoundException.class)
+    public ResponseEntity<Map<String, Object>> handleNoResource(NoResourceFoundException ex) {
+        return buildResponse(HttpStatus.NOT_FOUND, "Rota não encontrada.", null);
+    }
+
+    /* ------------------------------- Persistência ------------------------------- */
+
+    @ExceptionHandler(DataIntegrityViolationException.class)
+    public ResponseEntity<Map<String, Object>> handleDataIntegrity(DataIntegrityViolationException ex) {
+        log.error("Violação de integridade no banco", ex);
+
+        return buildResponse(
+                HttpStatus.CONFLICT,
+                "Os dados informados conflitam com registros existentes ou violam uma restrição do banco.",
+                null);
+    }
+
+    /* --------------------------------- Fallback --------------------------------- */
+
+    @ExceptionHandler(Exception.class)
+    public ResponseEntity<Map<String, Object>> handleGenericException(Exception ex) {
+        log.error("Erro interno não tratado", ex);
+
+        return buildResponse(
+                HttpStatus.INTERNAL_SERVER_ERROR,
+                "Ocorreu um erro interno no servidor.",
+                null);
+    }
+
+    private ResponseEntity<Map<String, Object>> buildResponse(
+            HttpStatus status,
+            String message,
+            Map<String, String> errors) {
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("timestamp", LocalDateTime.now().toString());
+        body.put("status", status.value());
+        body.put("error", status.getReasonPhrase());
+        body.put("message", message);
+
+        if (errors != null && !errors.isEmpty()) {
+            body.put("errors", errors);
+        }
+
+        return ResponseEntity.status(status).body(body);
+    }
 }
 </file>
 
@@ -2277,6 +2691,34 @@ public record CreateGroupDTO(
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/domain/dto/group/GroupResponseDTO.java">
+package ajudavcapi.domain.dto.group;
+
+import ajudavcapi.domain.dto.patient.PatientResponseDTO;
+import ajudavcapi.domain.entity.GroupEntity;
+import ajudavcapi.domain.mapper.PatientMapper;
+
+public record GroupResponseDTO(
+    Long id,
+    String name,
+    String inviteCode,
+    String patientName,
+    Long patientId,
+    PatientResponseDTO patient
+) {
+    public GroupResponseDTO(GroupEntity entity) {
+        this(
+            entity.getId(),
+            entity.getName(),
+            entity.getInviteCode(),
+            entity.getPatient() != null ? entity.getPatient().getName() : null,
+            entity.getPatient() != null ? entity.getPatient().getId() : null,
+            PatientMapper.toResponse(entity.getPatient(), entity.getId())
+        );
+    }
+}
+</file>
+
 <file path="src/main/java/ajudavcapi/domain/dto/user/UserRequestDTO.java">
 package ajudavcapi.domain.dto.user;
 
@@ -2330,68 +2772,6 @@ public record UserResponseDTO(
         );
     }
 
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/domain/entity/GroupMemberEntity.java">
-package ajudavcapi.domain.entity;
-
-import java.time.LocalDateTime;
-
-import ajudavcapi.domain.enums.GroupRole;
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.EnumType;
-import jakarta.persistence.Enumerated;
-import jakarta.persistence.FetchType;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.JoinColumn;
-import jakarta.persistence.ManyToOne;
-import jakarta.persistence.Table;
-import lombok.AllArgsConstructor;
-import lombok.EqualsAndHashCode;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
-
-@Entity
-@Table(name = "group_members")
-@Getter
-@Setter
-@NoArgsConstructor
-@AllArgsConstructor
-@EqualsAndHashCode(of = "id")
-public class GroupMemberEntity {
-
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
-    private Long id;
-
-    // Grupo o qual o membro pertencem
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "group_id", nullable = false)
-    private GroupEntity group;
-
-    // O usuario que é membro do grupo
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "user_id", nullable = false)
-    private UserEntity user;
-
-    // Função do membro
-    @Enumerated(EnumType.STRING)
-    @Column(name = "group_role", nullable = false)
-    private GroupRole role;
-
-    @Column(name = "joined_at", updatable = false)
-    private LocalDateTime joinedAt = LocalDateTime.now();
-
-    @Column(name = "can_edit_routine")
-    private boolean canEditRoutine = false;
-
-    @Column(name = "can_edit_progress", nullable = false)
-    private boolean canEditProgress = false;
 }
 </file>
 
@@ -2993,160 +3373,85 @@ public record AuthenticationDTO(
 ) {}
 </file>
 
-<file path="src/main/java/ajudavcapi/domain/dto/weeklyProgress/CreateWeeklyProgressDTO.java">
-package ajudavcapi.domain.dto.weeklyProgress;
-
-import io.swagger.v3.oas.annotations.media.Schema;
-import jakarta.validation.constraints.Max;
-import jakarta.validation.constraints.Min;
-import jakarta.validation.constraints.NotNull;
-
-public record CreateWeeklyProgressDTO(
-    @NotNull(message = "O mês é obrigatório")
-    @Min(value = 1, message = "O mês deve ser entre 1 e 12")
-    @Max(value = 12, message = "O mês deve ser entre 1 e 12")
-    Integer month,
-
-    @NotNull(message = "O ano é obrigatório")
-    Integer year,
-
-    @NotNull(message = "A semana do mês é obrigatória")
-    @Min(value = 1, message = "A semana mínima é 1")
-    @Max(value = 4, message = "A semana máxima é 4")
-    @Schema(description = "Semana do mês de 1 a 4.")
-    Integer weekOfMonth,
-
-    @NotNull(message = "A nota de comunicação é obrigatória")
-    @Min(value = 1, message = "A nota mínima é 1")
-    @Max(value = 10, message = "A nota máxima é 10")
-    Integer communicationScore,
-
-    @NotNull(message = "A nota de mobilidade é obrigatória")
-    @Min(value = 1) @Max(10)
-    Integer mobilityScore,
-
-    @NotNull(message = "A nota de memória é obrigatória")
-    @Min(value = 1) @Max(10)
-    Integer memoryScore,
-
-    Integer countAnimo,
-    Integer countFeliz,
-    Integer countApatia,
-    Integer countRaiva,
-    Integer countTriste,
-
-    String description
-) {}
-</file>
-
-<file path="src/main/java/ajudavcapi/domain/entity/GroupEntity.java">
+<file path="src/main/java/ajudavcapi/domain/entity/GroupMemberEntity.java">
 package ajudavcapi.domain.entity;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.time.LocalDateTime;
 
-import jakarta.persistence.CascadeType;
+import org.hibernate.Hibernate;
+
+import ajudavcapi.domain.enums.GroupRole;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
 import jakarta.persistence.FetchType;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
 import jakarta.persistence.JoinColumn;
 import jakarta.persistence.ManyToOne;
-import jakarta.persistence.OneToMany;
-import jakarta.persistence.OneToOne;
 import jakarta.persistence.Table;
 import lombok.AllArgsConstructor;
-import lombok.EqualsAndHashCode;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
-import java.time.LocalDateTime;
-import ajudavcapi.domain.enums.GroupStatus;
-import jakarta.persistence.EnumType;
-import jakarta.persistence.Enumerated;
 
 @Entity
-@Table(name = "care_groups")
+@Table(name = "group_members")
 @Getter
 @Setter
 @NoArgsConstructor
 @AllArgsConstructor
-@EqualsAndHashCode(of = "id")
-public class GroupEntity {
+public class GroupMemberEntity {
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
 
-    @Column(name = "name", nullable = false)
-    private String name;
+    // Grupo ao qual o membro pertence
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "group_id", nullable = false)
+    private GroupEntity group;
 
-    @Column(name = "invite_code", nullable = false, unique = true, length = 6)
-    private String inviteCode;
+    // Usuário que é membro do grupo
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "user_id", nullable = false)
+    private UserEntity user;
 
-    @OneToOne(fetch = FetchType.LAZY, cascade = CascadeType.ALL, orphanRemoval = true)
-    @JoinColumn(name = "patient_id", nullable = true, unique = true)
-    private PatientEntity patient;
-
-    @ManyToOne(fetch = FetchType.LAZY)
-    @JoinColumn(name = "leader_id", nullable = false)
-    private UserEntity leader;
-
-    @OneToMany(mappedBy = "group", cascade = CascadeType.ALL, orphanRemoval = true)
-    private List<GroupMemberEntity> members = new ArrayList<>();
-
+    // Função do membro
     @Enumerated(EnumType.STRING)
-    @Column(name = "status", nullable = false)
-    private GroupStatus status = GroupStatus.ACTIVE;
+    @Column(name = "group_role", nullable = false)
+    private GroupRole role;
 
-    @Column(name = "archived_at")
-    private LocalDateTime archivedAt;
+    @Column(name = "joined_at", updatable = false)
+    private LocalDateTime joinedAt = LocalDateTime.now();
 
-    public void archive() {
-        this.status = GroupStatus.ARCHIVED;
-        this.archivedAt = LocalDateTime.now();
+    @Column(name = "can_edit_routine")
+    private boolean canEditRoutine = false;
+
+    @Column(name = "can_edit_progress", nullable = false)
+    private boolean canEditProgress = false;
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null) {
+            return false;
+        }
+        Class<?> thisClass = Hibernate.getClass(this);
+        Class<?> otherClass = Hibernate.getClass(o);
+        if (thisClass != otherClass) {
+            return false;
+        }
+        return id != null && id.equals(((GroupMemberEntity) o).getId());
     }
 
-    // Helper method para garantir o vínculo bidirecional com PatientEntity
-    public void setPatient(PatientEntity patient) {
-        this.patient = patient;
-        if (patient != null) {
-            patient.setGroup(this);
-        }
-    }
-
-    public void addMember(GroupMemberEntity member) {
-        if (member == null) {
-            return;
-        }
-
-        boolean alreadyAdded = members.stream()
-                .anyMatch(existing -> existing.getUser() != null
-                        && member.getUser() != null
-                        && existing.getUser().getId() != null
-                        && existing.getUser().getId().equals(
-                                member.getUser().getId()));
-
-        if (!alreadyAdded) {
-            members.add(member);
-            member.setGroup(this);
-        }
-    }
-
-    public void removeMember(GroupMemberEntity member) {
-        if (member != null && members.remove(member)) {
-            member.setGroup(null);
-        }
-    }
-
-    public void setInviteCode(String inviteCode) {
-        if (inviteCode != null) {
-            this.inviteCode = inviteCode.toUpperCase().trim();
-        } else {
-            this.inviteCode = null;
-        }
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
     }
 }
 </file>
@@ -4437,6 +4742,47 @@ public record CreatePatientDTO(
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/domain/dto/weeklyProgress/CreateWeeklyProgressDTO.java">
+package ajudavcapi.domain.dto.weeklyProgress;
+
+import io.swagger.v3.oas.annotations.media.Schema;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotNull;
+
+public record CreateWeeklyProgressDTO(
+
+    @NotNull(message = "A nota de comunicação é obrigatória")
+    @Min(value = 1, message = "A nota mínima é 1")
+    @Max(value = 10, message = "A nota máxima é 10")
+    Integer communicationScore,
+
+    @NotNull(message = "A nota de mobilidade é obrigatória")
+    @Min(value = 1)
+    @Max(value = 10)
+    Integer mobilityScore,
+
+    @NotNull(message = "A nota de memória é obrigatória")
+    @Min(value = 1)
+    @Max(value = 10)
+    Integer memoryScore,
+
+    Integer countAnimo,
+
+    Integer countFeliz,
+
+    Integer countApatia,
+
+    Integer countRaiva,
+
+    Integer countTriste,
+
+    @Schema(description = "Observações sobre o progresso semanal.")
+    String description
+
+) {}
+</file>
+
 <file path="src/main/java/ajudavcapi/domain/dto/weeklyProgress/WeeklyProgressResponseDTO.java">
 package ajudavcapi.domain.dto.weeklyProgress;
 
@@ -4464,6 +4810,149 @@ public record WeeklyProgressResponseDTO(
     Integer plannedActivities,
     Integer completedActivities
 ) {}
+</file>
+
+<file path="src/main/java/ajudavcapi/domain/entity/GroupEntity.java">
+package ajudavcapi.domain.entity;
+
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.hibernate.Hibernate;
+
+import ajudavcapi.domain.enums.GroupStatus;
+import jakarta.persistence.CascadeType;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.EnumType;
+import jakarta.persistence.Enumerated;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.OneToOne;
+import jakarta.persistence.Table;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@Entity
+@Table(name = "care_groups")
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+public class GroupEntity {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "name", nullable = false)
+    private String name;
+
+    @Column(name = "invite_code", nullable = false, unique = true, length = 6)
+    private String inviteCode;
+
+    /*
+     * Este lado é o DONO da FK (care_groups.patient_id).
+     * Ao persistir o grupo, o Hibernate persiste o paciente ANTES (para obter o id
+     * da FK) e, em cascata, seus AVCs e doenças.
+     */
+    @OneToOne(fetch = FetchType.LAZY, cascade = CascadeType.ALL, orphanRemoval = true)
+    @JoinColumn(name = "patient_id", unique = true)
+    private PatientEntity patient;
+
+    @ManyToOne(fetch = FetchType.LAZY, optional = false)
+    @JoinColumn(name = "leader_id", nullable = false)
+    private UserEntity leader;
+
+    @OneToMany(mappedBy = "group", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<GroupMemberEntity> members = new ArrayList<>();
+
+    @Enumerated(EnumType.STRING)
+    @Column(name = "status", nullable = false)
+    private GroupStatus status = GroupStatus.ACTIVE;
+
+    @Column(name = "archived_at")
+    private LocalDateTime archivedAt;
+
+    public void archive() {
+        this.status = GroupStatus.ARCHIVED;
+        this.archivedAt = LocalDateTime.now();
+    }
+
+    /** Mantém os dois lados do OneToOne sincronizados. */
+    public void setPatient(PatientEntity patient) {
+        if (this.patient != null && this.patient != patient) {
+            this.patient.setGroup(null);
+        }
+
+        this.patient = patient;
+
+        if (patient != null) {
+            patient.setGroup(this);
+        }
+    }
+
+    public void addMember(GroupMemberEntity member) {
+        if (member == null) {
+            return;
+        }
+
+        boolean alreadyAdded = members.stream()
+                .anyMatch(existing -> existing == member
+                        || (existing.getUser() != null
+                                && member.getUser() != null
+                                && existing.getUser().getId() != null
+                                && existing.getUser().getId().equals(member.getUser().getId())));
+
+        if (!alreadyAdded) {
+            members.add(member);
+            member.setGroup(this);
+        }
+    }
+
+    public void removeMember(GroupMemberEntity member) {
+        if (member == null) {
+            return;
+        }
+
+        if (members.removeIf(existing -> existing == member)) {
+            member.setGroup(null);
+        }
+    }
+
+    public void setInviteCode(String inviteCode) {
+        this.inviteCode = inviteCode != null ? inviteCode.toUpperCase().trim() : null;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null) {
+            return false;
+        }
+        Class<?> thisClass = Hibernate.getClass(this);
+        Class<?> otherClass = Hibernate.getClass(o);
+        if (thisClass != otherClass) {
+            return false;
+        }
+        return id != null && id.equals(((GroupEntity) o).getId());
+    }
+
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
+    }
+}
 </file>
 
 <file path="src/main/java/ajudavcapi/domain/entity/WeeklyProgressEntity.java">
@@ -4590,32 +5079,6 @@ public interface DeviceTokenRepository extends JpaRepository<DeviceToken, Long> 
 
     // Exclui um token quando o usuário faz logout no celular
     void deleteByToken(String token);
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/domain/repository/GroupRepository.java">
-package ajudavcapi.domain.repository;
-
-import java.util.List;
-import java.util.Optional;
-import org.springframework.data.jpa.repository.JpaRepository;
-import org.springframework.data.jpa.repository.Query;
-import org.springframework.data.repository.query.Param;
-import ajudavcapi.domain.entity.GroupEntity;
-import ajudavcapi.domain.entity.UserEntity;
-
-public interface GroupRepository extends JpaRepository<GroupEntity, Long> {
-
-    List<GroupEntity> findByLeader(UserEntity leader);
-
-    @Query("SELECT DISTINCT g FROM GroupEntity g LEFT JOIN FETCH g.patient LEFT JOIN FETCH g.leader WHERE g.inviteCode = :inviteCode")
-    Optional<GroupEntity> findByInviteCode(@Param("inviteCode") String inviteCode);
-
-    boolean existsByInviteCode(String inviteCode);
-
-    @Query("SELECT DISTINCT g FROM GroupEntity g LEFT JOIN FETCH g.patient LEFT JOIN FETCH g.leader LEFT JOIN FETCH g.members m WHERE g.leader.id = :leaderId OR m.user.id = :userId")
-    Optional<GroupEntity> findByLeaderIdOrMembersUserId(@Param("leaderId") Long leaderId, @Param("userId") Long userId);
-
 }
 </file>
 
@@ -4940,143 +5403,42 @@ public class GroupMemberController {
 }
 </file>
 
-<file path="src/main/java/ajudavcapi/domain/entity/PatientEntity.java">
-package ajudavcapi.domain.entity;
+<file path="src/main/java/ajudavcapi/domain/repository/GroupRepository.java">
+package ajudavcapi.domain.repository;
 
-import java.time.LocalDate;
-import java.time.LocalDateTime;
-import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 
-import com.fasterxml.jackson.annotation.JsonIgnore;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
 
-import jakarta.persistence.CascadeType;
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.FetchType;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.OneToMany;
-import jakarta.persistence.OneToOne;
-import jakarta.persistence.PrePersist;
-import jakarta.persistence.Table;
-import lombok.AllArgsConstructor;
-import lombok.EqualsAndHashCode;
-import lombok.Getter;
-import lombok.NoArgsConstructor;
-import lombok.Setter;
+import ajudavcapi.domain.entity.GroupEntity;
+import ajudavcapi.domain.entity.UserEntity;
 
-@Entity
-@Table(name = "patients")
-@Getter
-@Setter
-@NoArgsConstructor
-@AllArgsConstructor
-@EqualsAndHashCode(of = "id")
-public class PatientEntity {
+public interface GroupRepository extends JpaRepository<GroupEntity, Long> {
 
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
-    private Long id;
+    List<GroupEntity> findByLeader(UserEntity leader);
 
-    @Column(name = "name", nullable = false)
-    private String name;
+    @Query("SELECT g FROM GroupEntity g LEFT JOIN FETCH g.patient LEFT JOIN FETCH g.leader WHERE g.inviteCode = :inviteCode")
+    Optional<GroupEntity> findByInviteCode(@Param("inviteCode") String inviteCode);
 
-    @Column(name = "birth_date")
-    private LocalDate birthDate;
+    boolean existsByInviteCode(String inviteCode);
 
-    @Column(name = "important_description", columnDefinition = "TEXT")
-    private String importantDescription;
 
-    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.LAZY)
-    private List<StrokeEntity> strokes = new ArrayList<>();
-
-    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true, fetch = FetchType.LAZY)
-    private List<DiseaseEntity> diseases = new ArrayList<>();
-
-    @JsonIgnore
-    @OneToOne(mappedBy = "patient")
-    private GroupEntity group;
-
-    @Column(name = "created_at", updatable = false)
-    private LocalDateTime createdAt;
-
-    @PrePersist
-    protected void onCreate() {
-        if (this.createdAt == null) {
-            this.createdAt = LocalDateTime.now();
-        }
-    }
-
-    public void addStroke(StrokeEntity stroke) {
-        if (stroke == null) {
-            return;
-        }
-
-        if (stroke.getPatient() != null && stroke.getPatient() != this) {
-            throw new IllegalArgumentException(
-                    "Este AVC já está associado a outro paciente.");
-        }
-
-        boolean alreadyAdded = strokes.stream().anyMatch(existing -> existing == stroke ||
-                (existing.getId() != null &&
-                        existing.getId().equals(stroke.getId())));
-
-        if (!alreadyAdded) {
-            strokes.add(stroke);
-            stroke.setPatient(this);
-        }
-    }
-
-    public void removeStroke(StrokeEntity stroke) {
-        if (stroke == null) {
-            return;
-        }
-
-        boolean removed = strokes.removeIf(existing -> existing == stroke ||
-                (stroke.getId() != null &&
-                        stroke.getId().equals(existing.getId())));
-
-        if (removed) {
-            stroke.setPatient(null);
-        }
-    }
-
-    public void addDisease(DiseaseEntity disease) {
-        if (disease == null) {
-            return;
-        }
-
-        if (disease.getPatient() != null && disease.getPatient() != this) {
-            throw new IllegalArgumentException(
-                    "Esta doença já está associada a outro paciente.");
-        }
-
-        boolean alreadyAdded = diseases.stream().anyMatch(existing -> existing == disease ||
-                (existing.getId() != null &&
-                        existing.getId().equals(disease.getId())));
-
-        if (!alreadyAdded) {
-            diseases.add(disease);
-            disease.setPatient(this);
-        }
-    }
-
-    public void removeDisease(DiseaseEntity disease) {
-        if (disease == null) {
-            return;
-        }
-
-        boolean removed = diseases.removeIf(existing -> existing == disease ||
-                (disease.getId() != null &&
-                        disease.getId().equals(existing.getId())));
-
-        if (removed) {
-            disease.setPatient(null);
-        }
-    }
-
+    @Query("""
+            SELECT g FROM GroupEntity g
+            LEFT JOIN FETCH g.patient
+            LEFT JOIN FETCH g.leader
+            WHERE g.leader.id = :leaderId
+               OR EXISTS (
+                    SELECT 1 FROM GroupMemberEntity m
+                    WHERE m.group = g AND m.user.id = :userId
+               )
+            """)
+    Optional<GroupEntity> findByLeaderIdOrMembersUserId(
+            @Param("leaderId") Long leaderId,
+            @Param("userId") Long userId);
 }
 </file>
 
@@ -5183,10 +5545,170 @@ public class UserService {
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/domain/entity/PatientEntity.java">
+package ajudavcapi.domain.entity;
+
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
+
+import org.hibernate.Hibernate;
+
+import com.fasterxml.jackson.annotation.JsonIgnore;
+
+import jakarta.persistence.CascadeType;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
+import jakarta.persistence.GeneratedValue;
+import jakarta.persistence.GenerationType;
+import jakarta.persistence.Id;
+import jakarta.persistence.OneToMany;
+import jakarta.persistence.OneToOne;
+import jakarta.persistence.PrePersist;
+import jakarta.persistence.Table;
+import lombok.AllArgsConstructor;
+import lombok.Getter;
+import lombok.NoArgsConstructor;
+import lombok.Setter;
+
+@Entity
+@Table(name = "patients")
+@Getter
+@Setter
+@NoArgsConstructor
+@AllArgsConstructor
+public class PatientEntity {
+
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(name = "name", nullable = false)
+    private String name;
+
+    @Column(name = "birth_date")
+    private LocalDate birthDate;
+
+    @Column(name = "important_description", columnDefinition = "TEXT")
+    private String importantDescription;
+
+    /*
+     * Lado "dono" da FK é StrokeEntity.patient / DiseaseEntity.patient.
+     * cascade ALL + orphanRemoval: salvar o paciente salva AVCs e doenças;
+     * remover da lista apaga a linha.
+     */
+    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<StrokeEntity> strokes = new ArrayList<>();
+
+    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true)
+    private List<DiseaseEntity> diseases = new ArrayList<>();
+
+    /*
+     * Lado INVERSO do vínculo (a coluna care_groups.patient_id pertence ao
+     * GroupEntity). Nunca é gravado por aqui; GroupEntity#setPatient mantém os
+     * dois lados sincronizados.
+     */
+    @JsonIgnore
+    @OneToOne(mappedBy = "patient", fetch = FetchType.LAZY)
+    private GroupEntity group;
+
+    @Column(name = "created_at", updatable = false)
+    private LocalDateTime createdAt;
+
+    @PrePersist
+    protected void onCreate() {
+        if (this.createdAt == null) {
+            this.createdAt = LocalDateTime.now();
+        }
+    }
+
+    public void addStroke(StrokeEntity stroke) {
+        if (stroke == null) {
+            return;
+        }
+
+        if (stroke.getPatient() != null && stroke.getPatient() != this) {
+            throw new IllegalArgumentException(
+                    "Este AVC já está associado a outro paciente.");
+        }
+
+        // Comparação por identidade: instâncias novas (id == null) são distintas.
+        boolean alreadyAdded = strokes.stream().anyMatch(existing -> existing == stroke);
+
+        if (!alreadyAdded) {
+            strokes.add(stroke);
+        }
+
+        stroke.setPatient(this);
+    }
+
+    public void removeStroke(StrokeEntity stroke) {
+        if (stroke == null) {
+            return;
+        }
+
+        // Com orphanRemoval, basta retirar da coleção; não zeramos patient
+        // (a coluna é NOT NULL e a entidade será excluída no flush).
+        strokes.removeIf(existing -> existing == stroke);
+    }
+
+    public void addDisease(DiseaseEntity disease) {
+        if (disease == null) {
+            return;
+        }
+
+        if (disease.getPatient() != null && disease.getPatient() != this) {
+            throw new IllegalArgumentException(
+                    "Esta doença já está associada a outro paciente.");
+        }
+
+        boolean alreadyAdded = diseases.stream().anyMatch(existing -> existing == disease);
+
+        if (!alreadyAdded) {
+            diseases.add(disease);
+        }
+
+        disease.setPatient(this);
+    }
+
+    public void removeDisease(DiseaseEntity disease) {
+        if (disease == null) {
+            return;
+        }
+
+        diseases.removeIf(existing -> existing == disease);
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null) {
+            return false;
+        }
+        Class<?> thisClass = Hibernate.getClass(this);
+        Class<?> otherClass = Hibernate.getClass(o);
+        if (thisClass != otherClass) {
+            return false;
+        }
+        return id != null && id.equals(((PatientEntity) o).getId());
+    }
+
+    @Override
+    public int hashCode() {
+        return Hibernate.getClass(this).hashCode();
+    }
+}
+</file>
+
 <file path="src/main/java/ajudavcapi/service/WeeklyProgressService.java">
 package ajudavcapi.service;
 
 import java.time.DayOfWeek;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.temporal.TemporalAdjusters;
 import java.util.List;
@@ -5244,39 +5766,67 @@ public class WeeklyProgressService {
 
         GroupEntity group = getUserGroup(userLogado);
         ensureGroupActive(group);
-
         requireProgressPermission(group, userLogado);
 
+        // Data de referência do registro
+        LocalDate referenceDate = LocalDate.now();
+
+        // Cálculo automático do período
+        int month = referenceDate.getMonthValue();
+        int year = referenceDate.getYear();
+
+        // Divide o mês em quatro períodos:
+        // Semana 1: dias 01 a 07
+        // Semana 2: dias 08 a 14
+        // Semana 3: dias 15 a 21
+        // Semana 4: dias 22 até o final do mês
+        int weekOfMonth = Math.min(
+                ((referenceDate.getDayOfMonth() - 1) / 7) + 1,
+                4
+        );
+
+        // Procura um registro existente para a semana atual
         WeeklyProgressEntity entity = weeklyProgressRepository
                 .findByGroupIdAndYearAndMonthAndWeekOfMonth(
                         group.getId(),
-                        dto.year(),
-                        dto.month(),
-                        dto.weekOfMonth())
+                        year,
+                        month,
+                        weekOfMonth
+                )
                 .orElseGet(WeeklyProgressEntity::new);
 
         boolean isNew = entity.getId() == null;
 
         entity.setUser(userLogado);
         entity.setGroup(group);
-        entity.setYear(dto.year());
-        entity.setMonth(dto.month());
-        entity.setWeekOfMonth(dto.weekOfMonth());
+
+        entity.setYear(year);
+        entity.setMonth(month);
+        entity.setWeekOfMonth(weekOfMonth);
 
         entity.setCommunicationScore(dto.communicationScore());
         entity.setMobilityScore(dto.mobilityScore());
         entity.setMemoryScore(dto.memoryScore());
 
         entity.setCountAnimo(
-                dto.countAnimo() != null ? dto.countAnimo() : 0);
+                dto.countAnimo() != null ? dto.countAnimo() : 0
+        );
+
         entity.setCountFeliz(
-                dto.countFeliz() != null ? dto.countFeliz() : 0);
+                dto.countFeliz() != null ? dto.countFeliz() : 0
+        );
+
         entity.setCountApatia(
-                dto.countApatia() != null ? dto.countApatia() : 0);
+                dto.countApatia() != null ? dto.countApatia() : 0
+        );
+
         entity.setCountRaiva(
-                dto.countRaiva() != null ? dto.countRaiva() : 0);
+                dto.countRaiva() != null ? dto.countRaiva() : 0
+        );
+
         entity.setCountTriste(
-                dto.countTriste() != null ? dto.countTriste() : 0);
+                dto.countTriste() != null ? dto.countTriste() : 0
+        );
 
         entity.setDescription(dto.description());
 
@@ -5287,22 +5837,25 @@ public class WeeklyProgressService {
         WeeklyProgressEntity saved =
                 weeklyProgressRepository.save(entity);
 
+        // Registro de auditoria
         activityLogService.createSystemLog(
                 userLogado,
                 group,
                 isNew
                         ? "Progresso semanal registrado"
                         : "Progresso semanal atualizado",
-                "Foi " + (isNew ? "registrado" : "atualizado")
+                "Foi "
+                        + (isNew ? "registrado" : "atualizado")
                         + " o acompanhamento da Semana "
-                        + dto.weekOfMonth()
+                        + weekOfMonth
                         + " do mês "
-                        + dto.month()
+                        + month
                         + "/"
-                        + dto.year()
+                        + year
                         + ".",
                 isNew ? "CREATE_PROGRESS" : "UPDATE_PROGRESS",
-                "AUDIT");
+                "AUDIT"
+        );
 
         return mapToDTO(saved);
     }
@@ -5327,19 +5880,20 @@ public class WeeklyProgressService {
 
         GroupEntity group = getUserGroup(userLogado);
         ensureGroupActive(group);
-
         requireProgressPermission(group, userLogado);
 
         WeeklyProgressEntity entity = weeklyProgressRepository
                 .findById(id)
                 .orElseThrow(() -> new ResourceNotFoundException(
-                        "Registro de progresso não encontrado."));
+                        "Registro de progresso não encontrado."
+                ));
 
         if (entity.getGroup() == null
                 || !entity.getGroup().getId().equals(group.getId())) {
 
             throw new AccessDeniedException(
-                    "Você não tem permissão para acessar este registro.");
+                    "Você não tem permissão para acessar este registro."
+            );
         }
 
         activityLogService.createSystemLog(
@@ -5348,7 +5902,8 @@ public class WeeklyProgressService {
                 "Registro de progresso excluído",
                 "Um registro de progresso semanal foi excluído.",
                 "DELETE_PROGRESS",
-                "AUDIT");
+                "AUDIT"
+        );
 
         weeklyProgressRepository.delete(entity);
     }
@@ -5359,7 +5914,8 @@ public class WeeklyProgressService {
                 || group.getStatus() == GroupStatus.ARCHIVED) {
 
             throw new ConflictException(
-                    "Este grupo está arquivado e permite somente consultas.");
+                    "Este grupo está arquivado e permite somente consultas."
+            );
         }
     }
 
@@ -5376,7 +5932,8 @@ public class WeeklyProgressService {
         GroupMemberEntity member = groupMemberRepository
                 .findByGroupIdAndUserId(group.getId(), user.getId())
                 .orElseThrow(() -> new AccessDeniedException(
-                        "Usuário não pertence a este grupo."));
+                        "Usuário não pertence a este grupo."
+                ));
 
         if (member.getRole() == GroupRole.LEADER
                 || member.isCanEditProgress()) {
@@ -5384,7 +5941,8 @@ public class WeeklyProgressService {
         }
 
         throw new AccessDeniedException(
-                "O líder não concedeu permissão para editar o progresso semanal.");
+                "O líder não concedeu permissão para editar o progresso semanal."
+        );
     }
 
     private WeeklyProgressResponseDTO mapToDTO(
@@ -5409,34 +5967,42 @@ public class WeeklyProgressService {
                         .countByGroupIdAndEventDateTimeBetween(
                                 groupId,
                                 startPeriod,
-                                endPeriod));
+                                endPeriod
+                        )
+        );
 
         int completed = Math.toIntExact(
                 calendarEventRepository
                         .countCompletedByGroupIdAndEventDateTimeBetween(
                                 groupId,
                                 startPeriod,
-                                endPeriod));
+                                endPeriod
+                        )
+        );
 
         return weeklyProgressMapper.toResponseDTO(
                 entity,
                 planned,
-                completed);
+                completed
+        );
     }
 
     private GroupEntity getUserGroup(UserEntity user) {
 
         if (user == null || user.getId() == null) {
             throw new AccessDeniedException(
-                    "Usuário não autenticado.");
+                    "Usuário não autenticado."
+            );
         }
 
         return groupRepository
                 .findByLeaderIdOrMembersUserId(
                         user.getId(),
-                        user.getId())
+                        user.getId()
+                )
                 .orElseThrow(() -> new AccessDeniedException(
-                        "Usuário não possui nenhum grupo associado."));
+                        "Usuário não possui nenhum grupo associado."
+                ));
     }
 }
 </file>
@@ -5479,7 +6045,6 @@ import ajudavcapi.service.UserService;
 import jakarta.validation.Valid;
 import java.net.URI;
 import java.util.Collections;
-import org.springframework.http.HttpStatus;
 
 @RestController
 @Tag(name = "Autenticação", description = "Autenticação local, cadastro e login com Google.")
@@ -5616,470 +6181,6 @@ public class AuthenticationController {
         } catch (Exception e) {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body("Erro na autenticação com o Google.");
         }
-    }
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/service/GroupService.java">
-package ajudavcapi.service;
-
-import java.security.SecureRandom;
-
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import ajudavcapi.domain.dto.group.CreateGroupDTO;
-import ajudavcapi.domain.dto.group.GroupResponseDTO;
-import ajudavcapi.domain.dto.group.JoinGroupDTO;
-import ajudavcapi.domain.dto.group.UpdateGroupDTO;
-import ajudavcapi.domain.entity.GroupEntity;
-import ajudavcapi.domain.entity.GroupMemberEntity;
-import ajudavcapi.domain.entity.PatientEntity;
-import ajudavcapi.domain.entity.StrokeEntity;
-import ajudavcapi.domain.entity.UserEntity;
-import ajudavcapi.domain.entity.DiseaseEntity;
-import ajudavcapi.domain.enums.GroupRole;
-import ajudavcapi.exception.GroupNotFoundException;
-import ajudavcapi.domain.repository.GroupRepository;
-import ajudavcapi.domain.repository.UserRepository;
-
-@Service
-public class GroupService {
-
-        private final GroupRepository groupRepository;
-        private final UserRepository userRepository;
-
-        private static final String CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-
-        private static final SecureRandom RANDOM = new SecureRandom();
-
-        public GroupService(
-                        GroupRepository groupRepository,
-                        UserRepository userRepository) {
-                this.groupRepository = groupRepository;
-                this.userRepository = userRepository;
-        }
-
-        @Transactional
-        public GroupResponseDTO createGroup(
-                        CreateGroupDTO dto,
-                        UserEntity leader) {
-
-                if (leader == null || leader.getId() == null) {
-                        throw new IllegalArgumentException("Usuário autenticado não identificado.");
-                }
-
-                UserEntity managedLeader = userRepository.findById(leader.getId())
-                                .orElseThrow(() -> new IllegalArgumentException(
-                                                "Líder não encontrado."));
-
-                if (managedLeader.getGroup() != null) {
-                        throw new IllegalArgumentException(
-                                        "O usuário já está associado a um grupo.");
-                }
-
-                GroupEntity group = new GroupEntity();
-
-                group.setName(dto.name());
-                group.setLeader(managedLeader);
-                managedLeader.setGroup(group);
-                group.setInviteCode(generateInviteCode());
-
-                if (dto.patient() != null) {
-
-                        PatientEntity patient = new PatientEntity();
-
-                        patient.setName(dto.patient().name().trim());
-                        patient.setBirthDate(dto.patient().birthDate());
-                        patient.setImportantDescription(
-                                        dto.patient().importantDescription());
-
-                        if (dto.patient().strokes() != null) {
-
-                                for (ajudavcapi.domain.dto.stroke.CreateStrokeDTO strokeDTO : dto.patient().strokes()) {
-
-                                        StrokeEntity stroke = new StrokeEntity();
-
-                                        stroke.setStrokeType(
-                                                        strokeDTO.strokeType());
-
-                                        stroke.setStrokeDate(
-                                                        strokeDTO.strokeDate());
-
-                                        patient.addStroke(stroke);
-                                }
-                        }
-
-                        if (dto.patient().diseases() != null) {
-                                for (var diseaseType : dto.patient().diseases()) {
-
-                                        if (diseaseType == null) {
-                                                continue;
-                                        }
-
-                                        DiseaseEntity disease = new DiseaseEntity();
-                                        disease.setType(diseaseType);
-
-                                        patient.addDisease(disease);
-                                }
-                        }
-                        patient.setGroup(group);
-                        group.setPatient(patient);
-                }
-
-                GroupMemberEntity leaderMember = new GroupMemberEntity();
-
-                leaderMember.setUser(managedLeader);
-                leaderMember.setRole(GroupRole.LEADER);
-
-                group.addMember(leaderMember);
-
-                GroupEntity savedGroup = groupRepository.save(group);
-
-                return new GroupResponseDTO(savedGroup);
-        }
-
-        @Transactional
-        public GroupResponseDTO updateGroup(
-                        Long id,
-                        UpdateGroupDTO dto,
-                        UserEntity user) {
-
-                if (user == null || user.getId() == null) {
-                        throw new IllegalArgumentException(
-                                        "Usuário autenticado não identificado.");
-                }
-
-                if (dto == null || dto.name() == null || dto.name().isBlank()) {
-                        throw new IllegalArgumentException(
-                                        "O nome do grupo é obrigatório.");
-                }
-
-                GroupEntity group = groupRepository.findById(id)
-                                .orElseThrow(() -> new GroupNotFoundException(
-                                                "Grupo não encontrado para o ID especificado."));
-
-                if (group.getLeader() == null
-                                || !group.getLeader().getId().equals(user.getId())) {
-
-                        throw new org.springframework.security.access.AccessDeniedException(
-                                        "Apenas o líder pode alterar o nome do grupo.");
-                }
-
-                group.setName(dto.name().trim());
-
-                GroupEntity updatedGroup = groupRepository.save(group);
-
-                return new GroupResponseDTO(updatedGroup);
-        }
-
-        @Transactional
-        public GroupResponseDTO joinGroup(
-                        JoinGroupDTO dto,
-                        UserEntity user) {
-
-                if (user == null || user.getId() == null) {
-                        throw new IllegalArgumentException(
-                                        "Usuário autenticado não identificado.");
-                }
-
-                UserEntity managedUser = userRepository.findById(user.getId())
-                                .orElseThrow(() -> new IllegalArgumentException(
-                                                "Usuário não encontrado."));
-
-                if (managedUser.getGroup() != null) {
-                        throw new IllegalArgumentException(
-                                        "O usuário já está associado a um grupo.");
-                }
-
-                String inviteCode = dto.inviteCode().trim().toUpperCase();
-
-                GroupEntity group = groupRepository
-                                .findByInviteCode(inviteCode)
-                                .orElseThrow(() -> new GroupNotFoundException(
-                                                "Código de convite inválido ou grupo não encontrado."));
-
-                boolean alreadyMember = group.getMembers().stream()
-                                .anyMatch(member -> member.getUser().getId().equals(managedUser.getId()));
-
-                if (alreadyMember) {
-                        throw new IllegalArgumentException(
-                                        "O usuário já faz parte deste grupo.");
-                }
-
-                GroupMemberEntity newMember = new GroupMemberEntity();
-                newMember.setUser(managedUser);
-                newMember.setRole(GroupRole.MEMBER);
-
-                group.addMember(newMember);
-                managedUser.setGroup(group);
-
-                GroupEntity savedGroup = groupRepository.save(group);
-
-                return new GroupResponseDTO(savedGroup);
-        }
-
-        @Transactional(readOnly = true)
-        public GroupResponseDTO getMyGroup(UserEntity user) {
-
-                if (user == null || user.getId() == null) {
-                        throw new IllegalArgumentException(
-                                        "Usuário autenticado não identificado.");
-                }
-
-                GroupEntity group = groupRepository
-                                .findByLeaderIdOrMembersUserId(
-                                                user.getId(),
-                                                user.getId())
-                                .orElseThrow(() -> new GroupNotFoundException(
-                                                "O usuário não pertence a nenhum grupo de cuidado."));
-
-                return new GroupResponseDTO(group);
-        }
-
-        @Transactional(readOnly = true)
-        public GroupResponseDTO getGroupById(
-                        Long id,
-                        UserEntity user) {
-
-                GroupEntity group = groupRepository.findById(id)
-                                .orElseThrow(() -> new GroupNotFoundException(
-                                                "Grupo não encontrado para o ID especificado."));
-
-                if (user == null || user.getId() == null) {
-                        throw new IllegalArgumentException(
-                                        "Usuário autenticado não identificado.");
-                }
-
-                boolean isMemberOrLeader = group.getLeader() != null
-                                && group.getLeader().getId().equals(user.getId())
-                                || group.getMembers().stream()
-                                                .anyMatch(member -> member.getUser().getId().equals(user.getId()));
-
-                if (!isMemberOrLeader) {
-                        throw new IllegalArgumentException(
-                                        "Você não possui acesso a este grupo.");
-                }
-
-                return new GroupResponseDTO(group);
-        }
-
-        private String generateInviteCode() {
-
-                String code;
-
-                do {
-                        StringBuilder sb = new StringBuilder(6);
-
-                        for (int i = 0; i < 6; i++) {
-
-                                sb.append(
-                                                CHARACTERS.charAt(
-                                                                RANDOM.nextInt(
-                                                                                CHARACTERS.length())));
-                        }
-
-                        code = sb.toString();
-
-                } while (groupRepository.existsByInviteCode(code));
-
-                return code;
-        }
-}
-</file>
-
-<file path="src/main/java/ajudavcapi/service/PatientService.java">
-package ajudavcapi.service;
-
-import java.util.Collections;
-import java.util.List;
-
-import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
-
-import ajudavcapi.domain.dto.disease.DiseaseResponseDTO;
-import ajudavcapi.domain.dto.patient.CreatePatientDTO;
-import ajudavcapi.domain.dto.patient.PatientResponseDTO;
-import ajudavcapi.domain.dto.patient.UpdatePatientDTO;
-import ajudavcapi.domain.dto.stroke.StrokeResponseDTO;
-import ajudavcapi.domain.entity.DiseaseEntity;
-import ajudavcapi.domain.entity.GroupEntity;
-import ajudavcapi.domain.entity.PatientEntity;
-import ajudavcapi.domain.entity.StrokeEntity;
-import ajudavcapi.domain.entity.UserEntity;
-import ajudavcapi.domain.repository.GroupRepository;
-import ajudavcapi.domain.repository.PatientRepository;
-import ajudavcapi.domain.enums.DiseaseType;
-
-@Service
-public class PatientService {
-
-    private final PatientRepository patientRepository;
-    private final GroupRepository groupRepository;
-
-    public PatientService(
-            PatientRepository patientRepository,
-            GroupRepository groupRepository) {
-
-        this.patientRepository = patientRepository;
-        this.groupRepository = groupRepository;
-    }
-
-    @Transactional
-    public PatientResponseDTO createPatient(
-            CreatePatientDTO dto,
-            UserEntity userLogado) {
-
-        GroupEntity group = findGroupByUser(userLogado);
-
-        if (group.getPatient() != null) {
-            throw new IllegalArgumentException(
-                    "Este grupo já possui um paciente cadastrado.");
-        }
-
-        PatientEntity patient = new PatientEntity();
-        patient.setName(dto.name());
-        patient.setBirthDate(dto.birthDate());
-        patient.setImportantDescription(dto.importantDescription());
-        patient.setGroup(group);
-
-        if (dto.strokes() != null) {
-            for (var strokeDTO : dto.strokes()) {
-                StrokeEntity stroke = new StrokeEntity();
-                stroke.setStrokeType(strokeDTO.strokeType());
-                stroke.setStrokeDate(strokeDTO.strokeDate());
-                patient.addStroke(stroke);
-            }
-        }
-
-        for (DiseaseType diseaseType : dto.diseases()) {
-            DiseaseEntity disease = new DiseaseEntity();
-            disease.setType(diseaseType);
-            patient.addDisease(disease);
-        }
-
-        PatientEntity savedPatient = patientRepository.saveAndFlush(patient);
-
-        group.setPatient(savedPatient);
-        groupRepository.save(group);
-
-        // ✅ PRINT DO MÉTODO CREATE (Usando savedPatient)
-        System.out.println("💾 [CREATE] DOENÇAS SALVAS NO BANCO: " + savedPatient.getDiseases().size());
-        savedPatient.getDiseases().forEach(d -> System.out.println(" - " + d.getType()));
-
-        return mapToResponseDTO(
-                savedPatient,
-                group.getId());
-    }
-
-    @Transactional(readOnly = true)
-    public PatientResponseDTO getPatientByGroup(
-            UserEntity userLogado) {
-
-        GroupEntity group = findGroupByUser(userLogado);
-
-        PatientEntity patient = group.getPatient();
-
-        if (patient == null) {
-            throw new IllegalArgumentException(
-                    "Nenhum paciente cadastrado para este grupo.");
-        }
-
-        return mapToResponseDTO(
-                patient,
-                group.getId());
-    }
-
-    @Transactional
-    public PatientResponseDTO updatePatient(
-            Long id,
-            UpdatePatientDTO dto,
-            UserEntity userLogado) {
-
-        GroupEntity group = findGroupByUser(userLogado);
-
-        PatientEntity patient = patientRepository.findById(id)
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Paciente não encontrado com o ID fornecido."));
-
-        if (group.getPatient() == null || !group.getPatient().getId().equals(patient.getId())) {
-            throw new IllegalArgumentException(
-                    "Você não tem permissão para alterar este paciente.");
-        }
-
-        patient.setName(dto.name());
-        patient.setBirthDate(dto.birthDate());
-        patient.setImportantDescription(dto.importantDescription());
-
-        if (dto.strokes() != null) {
-            patient.getStrokes().clear();
-            for (var strokeDTO : dto.strokes()) {
-                StrokeEntity stroke = new StrokeEntity();
-                stroke.setStrokeType(strokeDTO.strokeType());
-                stroke.setStrokeDate(strokeDTO.strokeDate());
-                patient.addStroke(stroke);
-            }
-        }
-
-        for (DiseaseType diseaseType : dto.diseases()) {
-            DiseaseEntity disease = new DiseaseEntity();
-            disease.setType(diseaseType);
-            patient.addDisease(disease);
-        }
-
-        PatientEntity updatedPatient = patientRepository.saveAndFlush(patient);
-
-        System.out.println("💾 [UPDATE] DOENÇAS ATUALIZADAS NO BANCO: " + updatedPatient.getDiseases().size());
-        updatedPatient.getDiseases().forEach(d -> System.out.println(" - " + d.getType()));
-
-        return mapToResponseDTO(
-                updatedPatient,
-                group.getId());
-    }
-
-    private GroupEntity findGroupByUser(UserEntity userLogado) {
-        if (userLogado.getGroup() != null) {
-            return userLogado.getGroup();
-        }
-
-        return groupRepository.findByLeader(userLogado)
-                .stream()
-                .findFirst()
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Usuário não está vinculado a um grupo."));
-    }
-
-    private PatientResponseDTO mapToResponseDTO(
-            PatientEntity patient,
-            Long groupId) {
-
-        List<StrokeResponseDTO> strokes = patient.getStrokes() == null
-                ? Collections.emptyList()
-                : patient.getStrokes()
-                        .stream()
-                        .map(stroke -> new StrokeResponseDTO(
-                                stroke.getId(),
-                                stroke.getStrokeType(),
-                                stroke.getStrokeDate()))
-                        .toList();
-
-        List<DiseaseResponseDTO> diseases = patient.getDiseases() == null
-                ? Collections.emptyList()
-                : patient.getDiseases()
-                        .stream()
-                        .map(disease -> new DiseaseResponseDTO(
-                                disease.getId(),
-                                disease.getType()))
-                        .toList();
-
-        return new PatientResponseDTO(
-                patient.getId(),
-                patient.getName(),
-                patient.getBirthDate(),
-                patient.getImportantDescription(),
-                strokes,
-                diseases,
-                groupId);
     }
 }
 </file>
@@ -6221,6 +6322,366 @@ public class UserEntity implements UserDetails, Serializable {
 }
 </file>
 
+<file path="src/main/java/ajudavcapi/service/GroupService.java">
+package ajudavcapi.service;
+
+import java.security.SecureRandom;
+
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import ajudavcapi.domain.dto.group.CreateGroupDTO;
+import ajudavcapi.domain.dto.group.GroupResponseDTO;
+import ajudavcapi.domain.dto.group.JoinGroupDTO;
+import ajudavcapi.domain.dto.group.UpdateGroupDTO;
+import ajudavcapi.domain.entity.GroupEntity;
+import ajudavcapi.domain.entity.GroupMemberEntity;
+import ajudavcapi.domain.entity.PatientEntity;
+import ajudavcapi.domain.entity.UserEntity;
+import ajudavcapi.domain.enums.GroupRole;
+import ajudavcapi.domain.mapper.PatientMapper;
+import ajudavcapi.domain.repository.GroupRepository;
+import ajudavcapi.domain.repository.UserRepository;
+import ajudavcapi.exception.ConflictException;
+import ajudavcapi.exception.GroupNotFoundException;
+
+@Service
+public class GroupService {
+
+        private final GroupRepository groupRepository;
+        private final UserRepository userRepository;
+
+        private static final String CHARACTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+        private static final SecureRandom RANDOM = new SecureRandom();
+
+        public GroupService(
+                        GroupRepository groupRepository,
+                        UserRepository userRepository) {
+                this.groupRepository = groupRepository;
+                this.userRepository = userRepository;
+        }
+
+        /**
+         * Cria o grupo e, opcionalmente, o paciente (com AVCs e doenças) numa única
+         * transação.
+         *
+         * Ordem deliberada:
+         * 1) validar e GERAR o código de convite (faz query) ANTES de alterar qualquer
+         * entidade gerenciada. Antes, o líder já apontava para um grupo ainda
+         * transiente quando a query rodava, o que expõe o auto-flush a
+         * "object references an unsaved transient instance".
+         * 2) montar o grafo em memória (grupo -> paciente -> AVCs/doenças; grupo ->
+         * membro líder).
+         * 3) um único saveAndFlush(group): o cascade persiste paciente, AVCs, doenças
+         * e membro, na ordem correta das FKs.
+         * 4) SOMENTE depois vincular users.group_id (grupo já persistido).
+         */
+        @Transactional
+        public GroupResponseDTO createGroup(
+                        CreateGroupDTO dto,
+                        UserEntity leader) {
+
+                if (leader == null || leader.getId() == null) {
+                        throw new IllegalArgumentException("Usuário autenticado não identificado.");
+                }
+
+                UserEntity managedLeader = userRepository.findById(leader.getId())
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Líder não encontrado."));
+
+                if (managedLeader.getGroup() != null) {
+                        throw new ConflictException(
+                                        "O usuário já está associado a um grupo.");
+                }
+
+                String inviteCode = generateInviteCode(); // (1) query antes de mutar entidades
+
+                GroupEntity group = new GroupEntity();
+                group.setName(dto.name().trim());
+                group.setLeader(managedLeader);
+                group.setInviteCode(inviteCode);
+
+                if (dto.patient() != null) { // (2)
+                        PatientEntity patient = PatientMapper.toEntity(dto.patient());
+                        group.setPatient(patient); // sincroniza os dois lados do OneToOne
+                }
+
+                GroupMemberEntity leaderMember = new GroupMemberEntity();
+                leaderMember.setUser(managedLeader);
+                leaderMember.setRole(GroupRole.LEADER);
+                group.addMember(leaderMember);
+
+                GroupEntity savedGroup = groupRepository.saveAndFlush(group); // (3)
+
+                managedLeader.setGroup(savedGroup); // (4) dirty-checking grava users.group_id no commit
+
+                return new GroupResponseDTO(savedGroup);
+        }
+
+        @Transactional
+        public GroupResponseDTO updateGroup(
+                        Long id,
+                        UpdateGroupDTO dto,
+                        UserEntity user) {
+
+                if (user == null || user.getId() == null) {
+                        throw new IllegalArgumentException(
+                                        "Usuário autenticado não identificado.");
+                }
+
+                if (dto == null || dto.name() == null || dto.name().isBlank()) {
+                        throw new IllegalArgumentException(
+                                        "O nome do grupo é obrigatório.");
+                }
+
+                GroupEntity group = groupRepository.findById(id)
+                                .orElseThrow(() -> new GroupNotFoundException(
+                                                "Grupo não encontrado para o ID especificado."));
+
+                if (group.getLeader() == null
+                                || !group.getLeader().getId().equals(user.getId())) {
+
+                        throw new org.springframework.security.access.AccessDeniedException(
+                                        "Apenas o líder pode alterar o nome do grupo.");
+                }
+
+                group.setName(dto.name().trim());
+
+                // Entidade já gerenciada: o UPDATE sai no commit; não é necessário save().
+                return new GroupResponseDTO(group);
+        }
+
+        @Transactional
+        public GroupResponseDTO joinGroup(
+                        JoinGroupDTO dto,
+                        UserEntity user) {
+
+                if (user == null || user.getId() == null) {
+                        throw new IllegalArgumentException(
+                                        "Usuário autenticado não identificado.");
+                }
+
+                UserEntity managedUser = userRepository.findById(user.getId())
+                                .orElseThrow(() -> new IllegalArgumentException(
+                                                "Usuário não encontrado."));
+
+                if (managedUser.getGroup() != null) {
+                        throw new IllegalArgumentException(
+                                        "O usuário já está associado a um grupo.");
+                }
+
+                String inviteCode = dto.inviteCode().trim().toUpperCase();
+
+                GroupEntity group = groupRepository
+                                .findByInviteCode(inviteCode)
+                                .orElseThrow(() -> new GroupNotFoundException(
+                                                "Código de convite inválido ou grupo não encontrado."));
+
+                boolean alreadyMember = group.getMembers().stream()
+                                .anyMatch(member -> member.getUser().getId().equals(managedUser.getId()));
+
+                if (alreadyMember) {
+                        throw new IllegalArgumentException(
+                                        "O usuário já faz parte deste grupo.");
+                }
+
+                GroupMemberEntity newMember = new GroupMemberEntity();
+                newMember.setUser(managedUser);
+                newMember.setRole(GroupRole.MEMBER);
+
+                group.addMember(newMember);
+
+                // group já é gerenciado: o flush no commit persiste o membro (cascade) e o
+                // UPDATE de users.group_id. Sem save() redundante (que faria merge).
+                managedUser.setGroup(group);
+
+                return new GroupResponseDTO(group);
+        }
+
+        @Transactional(readOnly = true)
+        public GroupResponseDTO getMyGroup(UserEntity user) {
+
+                if (user == null || user.getId() == null) {
+                        throw new IllegalArgumentException(
+                                        "Usuário autenticado não identificado.");
+                }
+
+                GroupEntity group = groupRepository
+                                .findByLeaderIdOrMembersUserId(
+                                                user.getId(),
+                                                user.getId())
+                                .orElseThrow(() -> new GroupNotFoundException(
+                                                "O usuário não pertence a nenhum grupo de cuidado."));
+
+                return new GroupResponseDTO(group);
+        }
+
+        @Transactional(readOnly = true)
+        public GroupResponseDTO getGroupById(
+                        Long id,
+                        UserEntity user) {
+
+                if (user == null || user.getId() == null) {
+                        throw new IllegalArgumentException(
+                                        "Usuário autenticado não identificado.");
+                }
+
+                GroupEntity group = groupRepository.findById(id)
+                                .orElseThrow(() -> new GroupNotFoundException(
+                                                "Grupo não encontrado para o ID especificado."));
+
+                boolean isLeader = group.getLeader() != null
+                                && group.getLeader().getId().equals(user.getId());
+
+                boolean isMember = group.getMembers().stream()
+                                .anyMatch(member -> member.getUser().getId().equals(user.getId()));
+
+                if (!isLeader && !isMember) {
+                        throw new IllegalArgumentException(
+                                        "Você não possui acesso a este grupo.");
+                }
+
+                return new GroupResponseDTO(group);
+        }
+
+        private String generateInviteCode() {
+
+                String code;
+
+                do {
+                        StringBuilder sb = new StringBuilder(6);
+
+                        for (int i = 0; i < 6; i++) {
+                                sb.append(CHARACTERS.charAt(RANDOM.nextInt(CHARACTERS.length())));
+                        }
+
+                        code = sb.toString();
+
+                } while (groupRepository.existsByInviteCode(code));
+
+                return code;
+        }
+}
+</file>
+
+<file path="src/main/java/ajudavcapi/service/PatientService.java">
+package ajudavcapi.service;
+
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import ajudavcapi.domain.dto.patient.CreatePatientDTO;
+import ajudavcapi.domain.dto.patient.PatientResponseDTO;
+import ajudavcapi.domain.dto.patient.UpdatePatientDTO;
+import ajudavcapi.domain.entity.GroupEntity;
+import ajudavcapi.domain.entity.PatientEntity;
+import ajudavcapi.domain.entity.UserEntity;
+import ajudavcapi.domain.mapper.PatientMapper;
+import ajudavcapi.domain.repository.GroupRepository;
+import ajudavcapi.domain.repository.PatientRepository;
+import ajudavcapi.exception.ConflictException;
+import ajudavcapi.exception.GroupNotFoundException;
+import ajudavcapi.exception.ResourceNotFoundException;
+
+@Service
+public class PatientService {
+
+    private final PatientRepository patientRepository;
+    private final GroupRepository groupRepository;
+
+    public PatientService(
+            PatientRepository patientRepository,
+            GroupRepository groupRepository) {
+
+        this.patientRepository = patientRepository;
+        this.groupRepository = groupRepository;
+    }
+
+    @Transactional
+    public PatientResponseDTO createPatient(
+            CreatePatientDTO dto,
+            UserEntity userLogado) {
+
+        GroupEntity group = findGroupByUser(userLogado);
+
+        if (group.getPatient() != null) {
+            throw new ConflictException(
+                    "Este grupo já possui um paciente cadastrado.");
+        }
+
+        // persiste paciente + AVCs + doenças (cascade) e obtém o id
+        PatientEntity patient = patientRepository.save(PatientMapper.toEntity(dto));
+
+        // o GroupEntity é o dono da FK: grava care_groups.patient_id
+        group.setPatient(patient);
+        groupRepository.flush();
+
+        return PatientMapper.toResponse(patient, group.getId());
+    }
+
+    @Transactional(readOnly = true)
+    public PatientResponseDTO getPatientByGroup(UserEntity userLogado) {
+
+        GroupEntity group = findGroupByUser(userLogado);
+
+        PatientEntity patient = group.getPatient();
+
+        if (patient == null) {
+            throw new ResourceNotFoundException(
+                    "Nenhum paciente cadastrado para este grupo.");
+        }
+
+        return PatientMapper.toResponse(patient, group.getId());
+    }
+
+    @Transactional
+    public PatientResponseDTO updatePatient(
+            Long id,
+            UpdatePatientDTO dto,
+            UserEntity userLogado) {
+
+        GroupEntity group = findGroupByUser(userLogado);
+
+        PatientEntity patient = patientRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException(
+                        "Paciente não encontrado com o ID fornecido."));
+
+        if (group.getPatient() == null || !group.getPatient().getId().equals(patient.getId())) {
+            throw new AccessDeniedException(
+                    "Você não tem permissão para alterar este paciente.");
+        }
+
+        PatientMapper.applyUpdate(patient, dto);
+
+        patientRepository.flush(); // INSERT/UPDATE/DELETE de AVCs e doenças
+
+        return PatientMapper.toResponse(patient, group.getId());
+    }
+
+    /**
+     * SEMPRE recarrega o grupo dentro da transação atual.
+     *
+     * Antes: usava userLogado.getGroup(). O userLogado vem do SecurityFilter, que
+     * o carrega fora de transação (open-in-view=false); seu "group" é um proxy
+     * LAZY desanexado, e qualquer acesso (ex.: group.getPatient()) lança
+     * LazyInitializationException -> HTTP 500.
+     */
+    private GroupEntity findGroupByUser(UserEntity userLogado) {
+
+        if (userLogado == null || userLogado.getId() == null) {
+            throw new AccessDeniedException("Usuário autenticado não identificado.");
+        }
+
+        return groupRepository
+                .findByLeaderIdOrMembersUserId(userLogado.getId(), userLogado.getId())
+                .orElseThrow(() -> new GroupNotFoundException(
+                        "Usuário não está vinculado a um grupo."));
+    }
+}
+</file>
+
 <file path="Dockerfile">
 # ---------- Build ----------
 FROM eclipse-temurin:21-jdk-jammy AS build
@@ -6250,178 +6711,6 @@ COPY --from=build /app/target/*.jar app.jar
 EXPOSE 8080
 
 ENTRYPOINT ["java", "-jar", "app.jar"]
-</file>
-
-<file path="pom.xml">
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-	xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-	xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
-	<modelVersion>4.0.0</modelVersion>
-
-	<parent>
-		<groupId>org.springframework.boot</groupId>
-		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>4.1.1</version>
-		<relativePath /> <!-- lookup parent from repository -->
-	</parent>
-
-	<groupId>ajudavcapi</groupId>
-	<artifactId>ajudavc-api-backend</artifactId>
-	<version>0.0.1-SNAPSHOT</version>
-	<name>ajudavc-api-backend</name>
-	<description>Backend do Projeto AjudAVC</description>
-	<url />
-	<licenses>
-		<license />
-	</licenses>
-	<developers>
-		<developer />
-	</developers>
-	<scm>
-		<connection />
-		<developerConnection />
-		<tag />
-		<url />
-	</scm>
-
-	<properties>
-		<java.version>21</java.version>
-	</properties>
-
-	<dependencies>
-	<dependency>
-    <groupId>org.springdoc</groupId>
-    <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
-    <version>3.1.1</version>
-</dependency>   
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-h2console</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-data-jpa</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-validation</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-webmvc</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-security</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-security-oauth2-client</artifactId>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-security-oauth2-client-test</artifactId>
-			<scope>test</scope>
-		</dependency>
-		<dependency>
-			<groupId>com.mysql</groupId>
-			<artifactId>mysql-connector-j</artifactId>
-			<scope>runtime</scope>
-		</dependency>
-
-		<dependency>
-			<groupId>com.h2database</groupId>
-			<artifactId>h2</artifactId>
-			<scope>runtime</scope>
-		</dependency>
-		<dependency>
-			<groupId>org.postgresql</groupId>
-			<artifactId>postgresql</artifactId>
-			<scope>runtime</scope>
-		</dependency>
-		<dependency>
-			<groupId>org.projectlombok</groupId>
-			<artifactId>lombok</artifactId>
-			<optional>true</optional>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-data-jpa-test</artifactId>
-			<scope>test</scope>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-validation-test</artifactId>
-			<scope>test</scope>
-		</dependency>
-		<dependency>
-			<groupId>org.springframework.boot</groupId>
-			<artifactId>spring-boot-starter-webmvc-test</artifactId>
-			<scope>test</scope>
-		</dependency>
-		<dependency>
-			<groupId>com.auth0</groupId>
-			<artifactId>java-jwt</artifactId>
-			<version>4.4.0</version>
-		</dependency>
-		<dependency>
-			<groupId>com.google.api-client</groupId>
-			<artifactId>google-api-client</artifactId>
-			<version>2.2.0</version>
-		</dependency>
-
-		<dependency>
-			<groupId>io.jsonwebtoken</groupId>
-			<artifactId>jjwt-api</artifactId>
-			<version>0.12.5</version>
-		</dependency>
-		<dependency>
-			<groupId>io.jsonwebtoken</groupId>
-			<artifactId>jjwt-impl</artifactId>
-			<version>0.12.5</version>
-			<scope>runtime</scope>
-		</dependency>
-		<dependency>
-			<groupId>io.jsonwebtoken</groupId>
-			<artifactId>jjwt-jackson</artifactId>
-			<version>0.12.5</version>
-			<scope>runtime</scope>
-		</dependency>
-	</dependencies>
-
-	<build>
-		<plugins>
-			<plugin>
-				<groupId>org.springframework.boot</groupId>
-				<artifactId>spring-boot-maven-plugin</artifactId>
-				<configuration>
-					<excludes>
-						<exclude>
-							<groupId>org.projectlombok</groupId>
-							<artifactId>lombok</artifactId>
-						</exclude>
-					</excludes>
-				</configuration>
-			</plugin>
-
-			<plugin>
-				<groupId>org.apache.maven.plugins</groupId>
-				<artifactId>maven-compiler-plugin</artifactId>
-				<configuration>
-					<source>${java.version}</source>
-					<target>${java.version}</target>
-					<annotationProcessorPaths>
-						<path>
-							<groupId>org.projectlombok</groupId>
-							<artifactId>lombok</artifactId>
-						</path>
-					</annotationProcessorPaths>
-				</configuration>
-			</plugin>
-		</plugins>
-	</build>
-</project>
 </file>
 
 <file path="src/main/java/ajudavcapi/config/SecurityConfigurations.java">
@@ -6478,7 +6767,7 @@ public class SecurityConfigurations {
 
                             .requestMatchers("/auth/me").authenticated();
 
-                    req.anyRequest().authenticated();
+                    req.anyRequest().permitAll();
                 })
                 .exceptionHandling(exception -> exception
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
@@ -6513,10 +6802,224 @@ public class SecurityConfigurations {
 }
 </file>
 
+<file path="pom.xml">
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <parent>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-parent</artifactId>
+        <version>4.1.1</version>
+        <relativePath /> <!-- lookup parent from repository -->
+    </parent>
+
+    <groupId>ajudavcapi</groupId>
+    <artifactId>ajudavc-api-backend</artifactId>
+    <version>0.0.1-SNAPSHOT</version>
+    <name>ajudavc-api-backend</name>
+    <description>Backend do Projeto AjudAVC</description>
+    <url />
+    <licenses>
+        <license />
+    </licenses>
+    <developers>
+        <developer />
+    </developers>
+    <scm>
+        <connection />
+        <developerConnection />
+        <tag />
+        <url />
+    </scm>
+
+    <properties>
+        <java.version>21</java.version>
+        <spring-ai.version>2.0.1</spring-ai.version>
+    </properties>
+
+	
+    <dependencyManagement>
+        <dependencies>
+            <dependency>
+                <groupId>org.springframework.ai</groupId>
+                <artifactId>spring-ai-bom</artifactId>
+                <version>${spring-ai.version}</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
+    <dependencies>
+        <dependency>
+            <groupId>org.springdoc</groupId>
+            <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+            <version>3.1.1</version>
+        </dependency>   
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-h2console</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-bom</artifactId>
+            <version>${spring-ai.version}</version>
+            <type>pom</type>
+            <scope>import</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-chat-memory</artifactId>
+        </dependency>
+        <!-- <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-ollama</artifactId>
+        </dependency> -->
+        <dependency>
+            <groupId>org.springframework.ai</groupId>
+            <artifactId>spring-ai-starter-model-google-genai</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-client</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-security-oauth2-client-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.mysql</groupId>
+            <artifactId>mysql-connector-j</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>com.h2database</groupId>
+            <artifactId>h2</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.postgresql</groupId>
+            <artifactId>postgresql</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <optional>true</optional>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-jpa-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-validation-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>com.auth0</groupId>
+            <artifactId>java-jwt</artifactId>
+            <version>4.4.0</version>
+        </dependency>
+        <dependency>
+            <groupId>com.google.api-client</groupId>
+            <artifactId>google-api-client</artifactId>
+            <version>2.2.0</version>
+        </dependency>
+
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+            <version>0.12.5</version>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
+            <version>0.12.5</version>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <version>0.12.5</version>
+            <scope>runtime</scope>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <plugins>
+            <plugin>
+                <groupId>org.springframework.boot</groupId>
+                <artifactId>spring-boot-maven-plugin</artifactId>
+                <configuration>
+                    <excludes>
+                        <exclude>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </exclude>
+                    </excludes>
+                </configuration>
+            </plugin>
+
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <source>${java.version}</source>
+                    <target>${java.version}</target>
+                    <annotationProcessorPaths>
+                        <path>
+                            <groupId>org.projectlombok</groupId>
+                            <artifactId>lombok</artifactId>
+                        </path>
+                    </annotationProcessorPaths>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+</file>
+
 <file path="src/main/resources/application.properties">
 spring.application.name=ajudavcapi
 server.address=0.0.0.0
 server.port=8055
+
+# # --- CONEXÃO OLLAMA PARA CHAT COM IA ---
+# spring.ai.ollama.base-url=http://localhost:11434
+# spring.ai.ollama.chat.options.model=llama3.2
+
+# --- GEMINI API IA ---
+spring.ai.google.genai.api-key=AQ.Ab8RN6K5L1iJhtZxhHHzp4Wnp9QjlHlkxAQbhe9aeNbrRXa7fw
+spring.ai.google.genai.chat.model=gemini-3.8-flash
+spring.ai.google.genai.chat.temperature=0.7
 
 # --- CONEXÃO BANCO PRODUÇÃO (MYSQL HOSTINGER) ---
 spring.datasource.url=jdbc:mysql://76.13.88.17:3306/u947092305_TCCTI27GRUPO2?autoReconnect=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC

@@ -8,6 +8,7 @@ C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\GroupController.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\GroupMemberController.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\MonthlySummaryController.java
+C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\OllamaController.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\PatientController.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\UserController.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\controller\WeeklyProgressController.java
@@ -56,6 +57,7 @@ C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\enum
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\enums\GroupStatus.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\enums\MoodState.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\enums\StrokeType.java
+C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\mapper\PatientMapper.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\mapper\WeeklyProgressMapper.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\repository\ActivityLogRepository.java
 C:\Users\thoma\Documents\GitHub\AjudAVC-API\src\main\java\ajudavcapi\domain\repository\CalendarEventRepository.java
