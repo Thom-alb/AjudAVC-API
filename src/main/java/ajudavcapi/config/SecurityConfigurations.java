@@ -51,7 +51,7 @@ public class SecurityConfigurations {
 
                             .requestMatchers("/auth/me").authenticated();
 
-                    req.anyRequest().authenticated();
+                    req.anyRequest().permitAll();
                 })
                 .exceptionHandling(exception -> exception
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
