@@ -6,7 +6,6 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
@@ -22,53 +21,38 @@ import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 import jakarta.validation.ConstraintViolationException;
 
-/**
- * Contrato de erro: sempre { timestamp, status, error, message [, errors] }.
- * O app lê error.response.data.message.
- *
- * Correções:
- * - Antes, o handler genérico (Exception.class) capturava também falhas de
- * validação (@Valid), JSON inválido, enum desconhecido, método HTTP errado etc.
- * e as devolvia como 500. Agora cada uma vira 400/405/415/404 com mensagem útil.
- * - O handler 500 não registrava a causa em log: agora registra o stack trace.
- * - Existe ajudavcapi.exception.AccessDeniedException no mesmo pacote, mas o
- * import do Spring a "sombreava" e ela nunca era tratada; agora é tratada
- * (referenciada pelo nome totalmente qualificado).
- */
 @RestControllerAdvice
 public class GlobalExceptionHandler {
 
     private static final Logger log = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
     @ExceptionHandler(GroupNotFoundException.class)
-    public ResponseEntity<Map<String, Object>> handleGroupNotFound(GroupNotFoundException ex) {
+    public ResponseEntity<Object> handleGroupNotFound(GroupNotFoundException ex) {
         return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage(), null);
     }
 
     @ExceptionHandler(ResourceNotFoundException.class)
-    public ResponseEntity<Map<String, Object>> handleResourceNotFound(ResourceNotFoundException ex) {
+    public ResponseEntity<Object> handleResourceNotFound(ResourceNotFoundException ex) {
         return buildResponse(HttpStatus.NOT_FOUND, ex.getMessage(), null);
     }
 
     @ExceptionHandler({ AccessDeniedException.class, ajudavcapi.exception.AccessDeniedException.class })
-    public ResponseEntity<Map<String, Object>> handleAccessDenied(RuntimeException ex) {
+    public ResponseEntity<Object> handleAccessDenied(RuntimeException ex) {
         return buildResponse(HttpStatus.FORBIDDEN, ex.getMessage(), null);
     }
 
     @ExceptionHandler(ConflictException.class)
-    public ResponseEntity<Map<String, Object>> handleConflict(ConflictException ex) {
+    public ResponseEntity<Object> handleConflict(ConflictException ex) {
         return buildResponse(HttpStatus.CONFLICT, ex.getMessage(), null);
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
-    public ResponseEntity<Map<String, Object>> handleBadRequest(IllegalArgumentException ex) {
+    public ResponseEntity<Object> handleBadRequest(IllegalArgumentException ex) {
         return buildResponse(HttpStatus.BAD_REQUEST, ex.getMessage(), null);
     }
 
-    /* ------------------------ Validação e payload inválido ------------------------ */
-
     @ExceptionHandler(MethodArgumentNotValidException.class)
-    public ResponseEntity<Map<String, Object>> handleValidation(MethodArgumentNotValidException ex) {
+    public ResponseEntity<Object> handleValidation(MethodArgumentNotValidException ex) {
         Map<String, String> errors = new LinkedHashMap<>();
 
         ex.getBindingResult().getFieldErrors()
@@ -85,12 +69,12 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HandlerMethodValidationException.class)
-    public ResponseEntity<Map<String, Object>> handleMethodValidation(HandlerMethodValidationException ex) {
+    public ResponseEntity<Object> handleMethodValidation(HandlerMethodValidationException ex) {
         return buildResponse(HttpStatus.BAD_REQUEST, "Dados inválidos.", null);
     }
 
     @ExceptionHandler(ConstraintViolationException.class)
-    public ResponseEntity<Map<String, Object>> handleConstraintViolation(ConstraintViolationException ex) {
+    public ResponseEntity<Object> handleConstraintViolation(ConstraintViolationException ex) {
         Map<String, String> errors = new LinkedHashMap<>();
 
         ex.getConstraintViolations()
@@ -102,7 +86,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpMessageNotReadableException.class)
-    public ResponseEntity<Map<String, Object>> handleNotReadable(HttpMessageNotReadableException ex) {
+    public ResponseEntity<Object> handleNotReadable(HttpMessageNotReadableException ex) {
         log.warn("Corpo da requisição ilegível: {}", ex.getMostSpecificCause().getMessage());
 
         return buildResponse(
@@ -112,7 +96,7 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(MethodArgumentTypeMismatchException.class)
-    public ResponseEntity<Map<String, Object>> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
+    public ResponseEntity<Object> handleTypeMismatch(MethodArgumentTypeMismatchException ex) {
         return buildResponse(
                 HttpStatus.BAD_REQUEST,
                 "Valor inválido para o parâmetro '" + ex.getName() + "'.",
@@ -120,36 +104,22 @@ public class GlobalExceptionHandler {
     }
 
     @ExceptionHandler(HttpRequestMethodNotSupportedException.class)
-    public ResponseEntity<Map<String, Object>> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
+    public ResponseEntity<Object> handleMethodNotSupported(HttpRequestMethodNotSupportedException ex) {
         return buildResponse(HttpStatus.METHOD_NOT_ALLOWED, "Método HTTP não suportado para esta rota.", null);
     }
 
     @ExceptionHandler(HttpMediaTypeNotSupportedException.class)
-    public ResponseEntity<Map<String, Object>> handleMediaType(HttpMediaTypeNotSupportedException ex) {
+    public ResponseEntity<Object> handleMediaType(HttpMediaTypeNotSupportedException ex) {
         return buildResponse(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "Content-Type não suportado. Use application/json.", null);
     }
 
     @ExceptionHandler(NoResourceFoundException.class)
-    public ResponseEntity<Map<String, Object>> handleNoResource(NoResourceFoundException ex) {
+    public ResponseEntity<Object> handleNoResource(NoResourceFoundException ex) {
         return buildResponse(HttpStatus.NOT_FOUND, "Rota não encontrada.", null);
     }
 
-    /* ------------------------------- Persistência ------------------------------- */
-
-    @ExceptionHandler(DataIntegrityViolationException.class)
-    public ResponseEntity<Map<String, Object>> handleDataIntegrity(DataIntegrityViolationException ex) {
-        log.error("Violação de integridade no banco", ex);
-
-        return buildResponse(
-                HttpStatus.CONFLICT,
-                "Os dados informados conflitam com registros existentes ou violam uma restrição do banco.",
-                null);
-    }
-
-    /* --------------------------------- Fallback --------------------------------- */
-
     @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, Object>> handleGenericException(Exception ex) {
+    public ResponseEntity<Object> handleGenericException(Exception ex) {
         log.error("Erro interno não tratado", ex);
 
         return buildResponse(
@@ -158,7 +128,7 @@ public class GlobalExceptionHandler {
                 null);
     }
 
-    private ResponseEntity<Map<String, Object>> buildResponse(
+    private ResponseEntity<Object> buildResponse(
             HttpStatus status,
             String message,
             Map<String, String> errors) {

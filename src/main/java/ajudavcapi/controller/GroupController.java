@@ -13,6 +13,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
@@ -45,9 +46,6 @@ public class GroupController {
         this.groupMemberService = groupMemberService;
     }
 
-    /**
-     * Criar um novo Grupo de Cuidado.
-     */
     @Operation(summary = "Criar grupo de cuidado", description = "Cria um grupo de cuidado associado ao usuário autenticado, que passa a ser seu líder.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "201", description = "Recurso criado com sucesso; confira o cabeçalho Location"),
@@ -69,9 +67,6 @@ public class GroupController {
         return ResponseEntity.created(uri).body(response);
     }
 
-    /**
-     * Atualizar dados do Grupo (e do Paciente associado).
-     */
     @Operation(summary = "Atualizar grupo de cuidado", description = "Atualiza dados do grupo. O serviço deve validar que o usuário tem autoridade sobre o grupo informado.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Recurso atualizado com sucesso"),
@@ -91,9 +86,6 @@ public class GroupController {
         return ResponseEntity.ok(response);
     }
 
-    /**
-     * Entrar em um grupo existente informando o código de convite.
-     */
     @Operation(summary = "Ingressar em grupo", description = "Ingressa no grupo usando o código de convite, sujeito às regras de pertencimento e duplicidade.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Operação concluída com sucesso"),
@@ -120,19 +112,17 @@ public class GroupController {
             @ApiResponse(responseCode = "404", description = "Integrante não encontrado"),
             @ApiResponse(responseCode = "409", description = "Conflito com o estado atual do grupo")
     })
-    @PutMapping("/{id}/transfer-leadership")
-    public ResponseEntity<GroupMemberResponseDTO> transferLeadership(
-            @Parameter(description = "ID do vínculo do integrante que receberá a liderança") @PathVariable Long id,
-            @AuthenticationPrincipal UserEntity userLogado) {
+    
+    @PatchMapping("/{id}/leader/{targetUserId}")
+    public ResponseEntity<GroupResponseDTO> transferLeadership(
+            @PathVariable Long id,
+            @PathVariable Long targetUserId,
+            @AuthenticationPrincipal UserEntity currentUser) {
 
-        GroupMemberResponseDTO response = groupMemberService.transferLeadership(id, userLogado);
-
-        return ResponseEntity.ok(response);
+        GroupResponseDTO updated = groupService.transferLeadership(id, targetUserId, currentUser);
+        return ResponseEntity.ok(updated);
     }
 
-    /**
-     * Consultar informações do grupo do usuário logado.
-     */
     @Operation(summary = "Consultar meu grupo", description = "Retorna o grupo de cuidado associado ao usuário autenticado.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Operação concluída com sucesso"),
@@ -155,9 +145,6 @@ public class GroupController {
         return ResponseEntity.ok(response);
     }
 
-    /**
-     * Consultar grupo por ID.
-     */
     @Operation(summary = "Consultar grupo por ID", description = "Consulta um grupo somente se o usuário tiver acesso permitido a esse tenant.")
     @ApiResponses(value = {
             @ApiResponse(responseCode = "200", description = "Operação concluída com sucesso"),
@@ -173,6 +160,16 @@ public class GroupController {
             @AuthenticationPrincipal UserEntity userLogado) {
 
         GroupResponseDTO response = groupService.getGroupById(id, userLogado);
+        return ResponseEntity.ok(response);
+    }
+
+    @PatchMapping("/{groupId}/patient-user/{targetUserId}")
+    public ResponseEntity<GroupResponseDTO> linkPatientUser(
+            @PathVariable Long groupId,
+            @PathVariable Long targetUserId,
+            @AuthenticationPrincipal UserEntity currentUser) {
+
+        GroupResponseDTO response = groupService.linkPatientUser(groupId, targetUserId, currentUser);
         return ResponseEntity.ok(response);
     }
 }

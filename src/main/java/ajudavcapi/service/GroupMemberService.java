@@ -1,4 +1,3 @@
-
 package ajudavcapi.service;
 
 import java.time.LocalDateTime;
@@ -6,7 +5,6 @@ import java.util.List;
 
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import ajudavcapi.domain.dto.groupmember.GroupMemberResponseDTO;
 import ajudavcapi.domain.dto.groupmember.UpdateGroupMemberPermissionsDTO;
@@ -16,73 +14,50 @@ import ajudavcapi.domain.entity.GroupMemberEntity;
 import ajudavcapi.domain.entity.UserEntity;
 import ajudavcapi.domain.enums.GroupRole;
 import ajudavcapi.domain.enums.GroupStatus;
-import ajudavcapi.domain.repository.GroupMemberRepository;
-import ajudavcapi.domain.repository.GroupRepository;
-import ajudavcapi.domain.repository.UserRepository;
 import ajudavcapi.exception.ConflictException;
 import ajudavcapi.exception.GroupNotFoundException;
+import ajudavcapi.service.store.CareStore;
 
 @Service
 public class GroupMemberService {
 
-    private final GroupMemberRepository groupMemberRepository;
-    private final GroupRepository groupRepository;
-    private final UserRepository userRepository;
+    private final CareStore careStore;
     private final ActivityLogService activityLogService;
 
     public GroupMemberService(
-            GroupMemberRepository groupMemberRepository,
-            GroupRepository groupRepository,
-            UserRepository userRepository,
+            CareStore careStore,
             ActivityLogService activityLogService) {
-
-        this.groupMemberRepository = groupMemberRepository;
-        this.groupRepository = groupRepository;
-        this.userRepository = userRepository;
+        this.careStore = careStore;
         this.activityLogService = activityLogService;
     }
 
-    @Transactional
     public GroupMemberEntity addMemberToGroup(
             GroupEntity group,
             UserEntity user,
             GroupRole role) {
 
         if (group == null || group.getId() == null
-                || user == null || user.getId() == null) {
-            throw new IllegalArgumentException(
-                    "Grupo e usuário devem estar identificados.");
+                || user == null || (user.getId() == null && (user.getEmail() == null || user.getEmail().isBlank()))) {
+            throw new IllegalArgumentException("Grupo e usuário devem estar identificados.");
         }
 
         if (role == null) {
-            throw new IllegalArgumentException(
-                    "O papel do integrante é obrigatório.");
+            throw new IllegalArgumentException("O papel do integrante é obrigatório.");
         }
 
         if (role == GroupRole.LEADER) {
-            throw new IllegalArgumentException(
-                    "A liderança deve ser atribuída por meio da transferência específica.");
+            throw new IllegalArgumentException("A liderança deve ser atribuída por meio da transferência específica.");
         }
 
-        GroupEntity managedGroup = groupRepository.findById(group.getId())
-                .orElseThrow(() -> new GroupNotFoundException(
-                        "Grupo não encontrado."));
+        GroupEntity managedGroup = careStore.findGroupById(group.getId())
+                .orElseThrow(() -> new GroupNotFoundException("Grupo não encontrado."));
 
         ensureGroupActive(managedGroup);
 
-        if (groupMemberRepository.existsByGroupIdAndUserId(
-                managedGroup.getId(), user.getId())) {
-            throw new ConflictException(
-                    "O usuário já faz parte deste grupo.");
-        }
+        UserEntity managedUser = careStore.ensureUser(user);
 
-        UserEntity managedUser = userRepository.findById(user.getId())
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Usuário não encontrado."));
-
-        if (managedUser.getGroup() != null) {
-            throw new ConflictException(
-                    "O usuário já está associado a outro grupo.");
+        if (careStore.findGroupByUser(managedUser).isPresent() || managedUser.getGroup() != null) {
+            throw new ConflictException("O usuário já está associado a outro grupo.");
         }
 
         GroupMemberEntity member = new GroupMemberEntity();
@@ -93,22 +68,20 @@ public class GroupMemberService {
         managedGroup.addMember(member);
         managedUser.setGroup(managedGroup);
 
-        return groupMemberRepository.save(member);
+        GroupMemberEntity savedMember = careStore.saveMember(managedGroup.getId(), member);
+        careStore.saveGroup(managedGroup);
+
+        return savedMember;
     }
 
-    @Transactional(readOnly = true)
-    public List<GroupMemberResponseDTO> getGroupMembers(
-            UserEntity userLogado) {
-
+    public List<GroupMemberResponseDTO> getGroupMembers(UserEntity userLogado) {
         GroupEntity group = getUserGroup(userLogado);
 
-        return groupMemberRepository.findByGroupId(group.getId())
-                .stream()
+        return careStore.getMembersOfGroup(group.getId()).stream()
                 .map(this::mapToDTO)
                 .toList();
     }
 
-    @Transactional
     public GroupMemberResponseDTO updateMemberRole(
             Long memberId,
             UpdateGroupMemberRoleDTO dto,
@@ -121,33 +94,29 @@ public class GroupMemberService {
         GroupMemberEntity member = getMemberInGroup(memberId, group);
 
         if (member.getRole() == GroupRole.LEADER) {
-            throw new ConflictException(
-                    "Não é permitido alterar o papel do líder atual.");
+            throw new ConflictException("Não é permitido alterar o papel do líder atual.");
         }
 
         if (dto.role() == null || dto.role() == GroupRole.LEADER) {
-            throw new IllegalArgumentException(
-                    "A transferência de liderança deve ser realizada por uma operação específica.");
+            throw new IllegalArgumentException("A transferência de liderança deve ser realizada por uma operação específica.");
         }
 
         member.setRole(dto.role());
 
-        GroupMemberEntity updatedMember =
-                groupMemberRepository.save(member);
+        GroupMemberEntity updatedMember = careStore.saveMember(group.getId(), member);
+        careStore.saveGroup(group);
 
         activityLogService.createSystemLog(
                 userLogado,
                 group,
                 "Função atualizada: " + member.getUser().getName(),
-                "A função do integrante foi alterada para "
-                        + dto.role() + ".",
+                "A função do integrante foi alterada para " + dto.role() + ".",
                 "ROLE_UPDATE",
                 "AUDIT");
 
         return mapToDTO(updatedMember);
     }
 
-    @Transactional
     public GroupMemberResponseDTO transferLeadership(
             Long memberId,
             UserEntity userLogado) {
@@ -158,49 +127,48 @@ public class GroupMemberService {
 
         GroupMemberEntity newLeader = getMemberInGroup(memberId, group);
 
-        if (newLeader.getUser().getId().equals(userLogado.getId())) {
-            throw new ConflictException(
-                    "Você já é o líder deste grupo.");
+        if (isSameUser(newLeader.getUser(), userLogado)) {
+            throw new ConflictException("Você já é o líder deste grupo.");
         }
 
         if (newLeader.getRole() == GroupRole.LEADER) {
-            throw new ConflictException(
-                    "Este integrante já é o líder do grupo.");
+            throw new ConflictException("Este integrante já é o líder do grupo.");
         }
 
-        GroupMemberEntity currentLeader = groupMemberRepository
-                .findByGroupIdAndUserId(group.getId(), userLogado.getId())
-                .orElseThrow(() -> new ConflictException(
-                        "O registro de liderança atual não foi encontrado."));
+        GroupMemberEntity currentLeader = careStore.getMembersOfGroup(group.getId()).stream()
+                .filter(m -> isSameUser(m.getUser(), userLogado))
+                .findFirst()
+                .orElseThrow(() -> new ConflictException("O registro de liderança atual não foi encontrado."));
 
         if (currentLeader.getRole() != GroupRole.LEADER) {
-            throw new ConflictException(
-                    "O papel do líder atual está inconsistente.");
+            throw new ConflictException("O papel do líder atual está inconsistente.");
         }
+
+        UserEntity managedNewLeader = careStore.ensureUser(newLeader.getUser());
 
         currentLeader.setRole(GroupRole.MEMBER);
         currentLeader.setCanEditRoutine(false);
         currentLeader.setCanEditProgress(false);
 
+        newLeader.setUser(managedNewLeader);
         newLeader.setRole(GroupRole.LEADER);
         newLeader.setCanEditRoutine(true);
         newLeader.setCanEditProgress(true);
 
-        group.setLeader(newLeader.getUser());
+        group.setLeader(managedNewLeader);
 
-        groupMemberRepository.saveAll(
-                List.of(currentLeader, newLeader));
-
-        groupRepository.save(group);
+        careStore.saveMember(group.getId(), currentLeader);
+        careStore.saveMember(group.getId(), newLeader);
+        careStore.saveGroup(group);
 
         activityLogService.createSystemLog(
                 userLogado,
                 group,
-                "Liderança transferida: " + newLeader.getUser().getName(),
+                "Liderança transferida: " + managedNewLeader.getName(),
                 "A liderança do grupo foi transferida de "
                         + userLogado.getName()
                         + " para "
-                        + newLeader.getUser().getName()
+                        + managedNewLeader.getName()
                         + ".",
                 "LEADERSHIP_TRANSFER",
                 "AUDIT");
@@ -208,7 +176,6 @@ public class GroupMemberService {
         return mapToDTO(newLeader);
     }
 
-    @Transactional
     public GroupMemberResponseDTO updateMemberPermissions(
             Long memberId,
             UpdateGroupMemberPermissionsDTO dto,
@@ -221,18 +188,14 @@ public class GroupMemberService {
         GroupMemberEntity member = getMemberInGroup(memberId, group);
 
         if (member.getRole() == GroupRole.LEADER) {
-            throw new ConflictException(
-                    "As permissões do líder não podem ser alteradas por este endpoint.");
+            throw new ConflictException("As permissões do líder não podem ser alteradas por este endpoint.");
         }
 
-        member.setCanEditRoutine(
-                Boolean.TRUE.equals(dto.canEditRoutine()));
+        member.setCanEditRoutine(Boolean.TRUE.equals(dto.canEditRoutine()));
+        member.setCanEditProgress(Boolean.TRUE.equals(dto.canEditProgress()));
 
-        member.setCanEditProgress(
-                Boolean.TRUE.equals(dto.canEditProgress()));
-
-        GroupMemberEntity updated =
-                groupMemberRepository.save(member);
+        GroupMemberEntity updated = careStore.saveMember(group.getId(), member);
+        careStore.saveGroup(group);
 
         activityLogService.createSystemLog(
                 userLogado,
@@ -249,39 +212,25 @@ public class GroupMemberService {
         return mapToDTO(updated);
     }
 
-    @Transactional
-    public void removeMember(
-            Long memberId,
-            UserEntity userLogado) {
-
+    public void removeMember(Long memberId, UserEntity userLogado) {
         GroupEntity group = getUserGroup(userLogado);
         ensureGroupActive(group);
 
         GroupMemberEntity member = getMemberInGroup(memberId, group);
 
-        boolean isLeader = group.getLeader() != null
-                && group.getLeader().getId().equals(userLogado.getId());
-
-        boolean isSelf = member.getUser().getId()
-                .equals(userLogado.getId());
+        boolean isLeader = isSameUser(group.getLeader(), userLogado);
+        boolean isSelf = isSameUser(member.getUser(), userLogado);
 
         if (!isLeader && !isSelf) {
-            throw new AccessDeniedException(
-                    "Você não tem permissão para remover este integrante.");
+            throw new AccessDeniedException("Você não tem permissão para remover este integrante.");
         }
 
-        boolean isOfficialLeader = group.getLeader() != null
-                && group.getLeader().getId().equals(member.getUser().getId());
-
+        boolean isOfficialLeader = isSameUser(group.getLeader(), member.getUser());
         if (isOfficialLeader || member.getRole() == GroupRole.LEADER) {
-            throw new ConflictException(
-                    "O líder não pode ser removido sem transferir a liderança.");
+            throw new ConflictException("O líder não pode ser removido sem transferir a liderança.");
         }
 
-        UserEntity managedUser = userRepository.findById(
-                member.getUser().getId())
-                .orElseThrow(() -> new IllegalArgumentException(
-                        "Usuário do grupo não encontrado."));
+        UserEntity managedUser = careStore.ensureUser(member.getUser());
 
         activityLogService.createSystemLog(
                 userLogado,
@@ -292,75 +241,62 @@ public class GroupMemberService {
                 "AUDIT");
 
         managedUser.setGroup(null);
-
         group.removeMember(member);
+        careStore.removeMember(group.getId(), member.getId());
+        careStore.saveGroup(group);
     }
 
     private void ensureGroupActive(GroupEntity group) {
-
-        if (group == null
-                || group.getStatus() == GroupStatus.ARCHIVED) {
-
-            throw new ConflictException(
-                    "Este grupo está arquivado e permite somente consultas.");
+        if (group == null || group.getStatus() == GroupStatus.ARCHIVED) {
+            throw new ConflictException("Este grupo está arquivado e permite somente consultas.");
         }
     }
 
     private GroupEntity getUserGroup(UserEntity user) {
-
-        if (user == null || user.getId() == null) {
-            throw new IllegalArgumentException(
-                    "Usuário autenticado não identificado.");
+        if (user == null || ((user.getEmail() == null || user.getEmail().isBlank()) && user.getId() == null)) {
+            throw new IllegalArgumentException("Usuário autenticado não identificado.");
         }
 
-        return groupRepository
-                .findByLeaderIdOrMembersUserId(
-                        user.getId(), user.getId())
-                .orElseThrow(() -> new GroupNotFoundException(
-                        "O usuário não pertence a nenhum grupo de cuidado."));
+        return careStore.findGroupByUser(user)
+                .orElseThrow(() -> new GroupNotFoundException("O usuário não pertence a nenhum grupo de cuidado."));
     }
 
-    private GroupMemberEntity getMemberInGroup(
-            Long memberId,
-            GroupEntity group) {
+    private GroupMemberEntity getMemberInGroup(Long memberId, GroupEntity group) {
+        GroupMemberEntity member = careStore.getMembersOfGroup(group.getId()).stream()
+                .filter(m -> memberId != null && memberId.equals(m.getId()))
+                .findFirst()
+                .orElseThrow(() -> new GroupNotFoundException("Membro do grupo não encontrado."));
 
-        GroupMemberEntity member = groupMemberRepository
-                .findById(memberId)
-                .orElseThrow(() -> new GroupNotFoundException(
-                        "Membro do grupo não encontrado."));
-
-        if (member.getGroup() == null
-                || !member.getGroup().getId().equals(group.getId())) {
-
-            throw new AccessDeniedException(
-                    "Este integrante pertence a outro grupo.");
+        if (member.getGroup() == null || !member.getGroup().getId().equals(group.getId())) {
+            throw new AccessDeniedException("Este integrante pertence a outro grupo.");
         }
 
         return member;
     }
 
-    private void ensureLeader(
-            GroupEntity group,
-            UserEntity user) {
-
-        if (group.getLeader() == null
-                || user == null
-                || user.getId() == null
-                || !group.getLeader().getId().equals(user.getId())) {
-
-            throw new AccessDeniedException(
-                    "Apenas o líder do grupo pode realizar esta operação.");
+    private void ensureLeader(GroupEntity group, UserEntity user) {
+        if (!isSameUser(group.getLeader(), user)) {
+            throw new AccessDeniedException("Apenas o líder do grupo pode realizar esta operação.");
         }
     }
 
-    private GroupMemberResponseDTO mapToDTO(
-            GroupMemberEntity entity) {
+    private boolean isSameUser(UserEntity first, UserEntity second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        if (first.getEmail() != null && second.getEmail() != null) {
+            return first.getEmail().trim().equalsIgnoreCase(second.getEmail().trim());
+        }
+        return first.getId() != null && first.getId().equals(second.getId());
+    }
 
+    private GroupMemberResponseDTO mapToDTO(GroupMemberEntity entity) {
+        UserEntity u = careStore.ensureUser(entity.getUser());
         return new GroupMemberResponseDTO(
                 entity.getId(),
-                entity.getUser().getId(),
-                entity.getUser().getName(),
-                entity.getUser().getEmail(),
+                u.getId(),
+                u.getName(),
+                u.getEmail(),
                 entity.getRole(),
                 entity.getJoinedAt(),
                 entity.isCanEditRoutine(),

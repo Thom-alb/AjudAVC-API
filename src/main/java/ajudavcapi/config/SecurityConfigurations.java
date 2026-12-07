@@ -6,8 +6,6 @@ import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
-import org.springframework.security.authentication.AuthenticationManager;
-import org.springframework.security.config.annotation.authentication.configuration.AuthenticationConfiguration;
 import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
@@ -43,15 +41,16 @@ public class SecurityConfigurations {
                     // Rotas públicas do Swagger
                     req.requestMatchers("/swagger-ui/**", "/swagger-ui.html", "/v3/api-docs/**").permitAll();
 
-                    // Rotas públicas de Autenticação
+                    // Rotas públicas de autenticação
                     req.requestMatchers(
+                            HttpMethod.POST,
                             "/auth/login",
                             "/auth/register",
-                            "/auth/google").permitAll()
+                            "/auth/google").permitAll();
 
-                            .requestMatchers("/auth/me").authenticated();
-
-                    req.anyRequest().permitAll();
+                    // Rota autenticada de perfil e demais endpoints da aplicação
+                    req.requestMatchers("/auth/me").authenticated();
+                    req.anyRequest().authenticated();
                 })
                 .exceptionHandling(exception -> exception
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
@@ -71,12 +70,6 @@ public class SecurityConfigurations {
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/**", configuration);
         return source;
-    }
-
-    @Bean
-    public AuthenticationManager authenticationManager(AuthenticationConfiguration authenticationConfiguration)
-            throws Exception {
-        return authenticationConfiguration.getAuthenticationManager();
     }
 
     @Bean

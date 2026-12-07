@@ -1,4 +1,3 @@
-
 package ajudavcapi.service;
 
 import java.time.DayOfWeek;
@@ -9,10 +8,10 @@ import java.util.List;
 
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import ajudavcapi.domain.dto.weeklyProgress.CreateWeeklyProgressDTO;
 import ajudavcapi.domain.dto.weeklyProgress.WeeklyProgressResponseDTO;
+import ajudavcapi.domain.entity.CalendarEventEntity;
 import ajudavcapi.domain.entity.GroupEntity;
 import ajudavcapi.domain.entity.GroupMemberEntity;
 import ajudavcapi.domain.entity.UserEntity;
@@ -20,56 +19,40 @@ import ajudavcapi.domain.entity.WeeklyProgressEntity;
 import ajudavcapi.domain.enums.GroupRole;
 import ajudavcapi.domain.enums.GroupStatus;
 import ajudavcapi.domain.mapper.WeeklyProgressMapper;
-import ajudavcapi.domain.repository.CalendarEventRepository;
-import ajudavcapi.domain.repository.GroupMemberRepository;
-import ajudavcapi.domain.repository.GroupRepository;
-import ajudavcapi.domain.repository.WeeklyProgressRepository;
 import ajudavcapi.exception.ConflictException;
 import ajudavcapi.exception.ResourceNotFoundException;
+import ajudavcapi.service.store.CareStore;
 
 @Service
 public class WeeklyProgressService {
 
-    private final WeeklyProgressRepository weeklyProgressRepository;
-    private final CalendarEventRepository calendarEventRepository;
-    private final GroupRepository groupRepository;
+    private final CareStore careStore;
     private final WeeklyProgressMapper weeklyProgressMapper;
-    private final GroupMemberRepository groupMemberRepository;
     private final ActivityLogService activityLogService;
 
     public WeeklyProgressService(
-            WeeklyProgressRepository weeklyProgressRepository,
-            CalendarEventRepository calendarEventRepository,
-            GroupRepository groupRepository,
+            CareStore careStore,
             WeeklyProgressMapper weeklyProgressMapper,
-            GroupMemberRepository groupMemberRepository,
             ActivityLogService activityLogService) {
 
-        this.weeklyProgressRepository = weeklyProgressRepository;
-        this.calendarEventRepository = calendarEventRepository;
-        this.groupRepository = groupRepository;
+        this.careStore = careStore;
         this.weeklyProgressMapper = weeklyProgressMapper;
-        this.groupMemberRepository = groupMemberRepository;
         this.activityLogService = activityLogService;
     }
 
-    @Transactional
     public WeeklyProgressResponseDTO createProgress(
             CreateWeeklyProgressDTO dto,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
-        requireProgressPermission(group, userLogado);
+        requireProgressPermission(group, managedUser);
 
-        // Data de referência do registro
         LocalDate referenceDate = LocalDate.now();
-
-        // Cálculo automático do período
         int month = referenceDate.getMonthValue();
         int year = referenceDate.getYear();
 
-        // Divide o mês em quatro períodos:
         // Semana 1: dias 01 a 07
         // Semana 2: dias 08 a 14
         // Semana 3: dias 15 a 21
@@ -79,19 +62,16 @@ public class WeeklyProgressService {
                 4
         );
 
-        // Procura um registro existente para a semana atual
-        WeeklyProgressEntity entity = weeklyProgressRepository
-                .findByGroupIdAndYearAndMonthAndWeekOfMonth(
-                        group.getId(),
-                        year,
-                        month,
-                        weekOfMonth
-                )
+        WeeklyProgressEntity entity = careStore.getWeeklyProgressByGroup(group.getId()).stream()
+                .filter(p -> Integer.valueOf(year).equals(p.getYear())
+                        && Integer.valueOf(month).equals(p.getMonth())
+                        && Integer.valueOf(weekOfMonth).equals(p.getWeekOfMonth()))
+                .findFirst()
                 .orElseGet(WeeklyProgressEntity::new);
 
         boolean isNew = entity.getId() == null;
 
-        entity.setUser(userLogado);
+        entity.setUser(managedUser);
         entity.setGroup(group);
 
         entity.setYear(year);
@@ -102,25 +82,11 @@ public class WeeklyProgressService {
         entity.setMobilityScore(dto.mobilityScore());
         entity.setMemoryScore(dto.memoryScore());
 
-        entity.setCountAnimo(
-                dto.countAnimo() != null ? dto.countAnimo() : 0
-        );
-
-        entity.setCountFeliz(
-                dto.countFeliz() != null ? dto.countFeliz() : 0
-        );
-
-        entity.setCountApatia(
-                dto.countApatia() != null ? dto.countApatia() : 0
-        );
-
-        entity.setCountRaiva(
-                dto.countRaiva() != null ? dto.countRaiva() : 0
-        );
-
-        entity.setCountTriste(
-                dto.countTriste() != null ? dto.countTriste() : 0
-        );
+        entity.setCountAnimo(dto.countAnimo() != null ? dto.countAnimo() : 0);
+        entity.setCountFeliz(dto.countFeliz() != null ? dto.countFeliz() : 0);
+        entity.setCountApatia(dto.countApatia() != null ? dto.countApatia() : 0);
+        entity.setCountRaiva(dto.countRaiva() != null ? dto.countRaiva() : 0);
+        entity.setCountTriste(dto.countTriste() != null ? dto.countTriste() : 0);
 
         entity.setDescription(dto.description());
 
@@ -128,12 +94,10 @@ public class WeeklyProgressService {
             entity.setCreatedAt(LocalDateTime.now());
         }
 
-        WeeklyProgressEntity saved =
-                weeklyProgressRepository.save(entity);
+        WeeklyProgressEntity saved = careStore.saveWeeklyProgress(group.getId(), entity);
 
-        // Registro de auditoria
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 isNew
                         ? "Progresso semanal registrado"
@@ -154,30 +118,29 @@ public class WeeklyProgressService {
         return mapToDTO(saved);
     }
 
-    @Transactional(readOnly = true)
     public List<WeeklyProgressResponseDTO> getGroupProgressHistory(
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
 
-        return weeklyProgressRepository
-                .findByGroupIdFetchUser(group.getId())
-                .stream()
+        return careStore.getWeeklyProgressByGroup(group.getId()).stream()
                 .map(this::mapToDTO)
                 .toList();
     }
 
-    @Transactional
     public void deleteProgress(
             Long id,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
-        requireProgressPermission(group, userLogado);
+        requireProgressPermission(group, managedUser);
 
-        WeeklyProgressEntity entity = weeklyProgressRepository
-                .findById(id)
+        WeeklyProgressEntity entity = careStore.getWeeklyProgressByGroup(group.getId()).stream()
+                .filter(p -> id != null && id.equals(p.getId()))
+                .findFirst()
                 .orElseThrow(() -> new ResourceNotFoundException(
                         "Registro de progresso não encontrado."
                 ));
@@ -191,7 +154,7 @@ public class WeeklyProgressService {
         }
 
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 "Registro de progresso excluído",
                 "Um registro de progresso semanal foi excluído.",
@@ -199,11 +162,10 @@ public class WeeklyProgressService {
                 "AUDIT"
         );
 
-        weeklyProgressRepository.delete(entity);
+        careStore.deleteWeeklyProgress(group.getId(), entity.getId());
     }
 
     private void ensureGroupActive(GroupEntity group) {
-
         if (group == null
                 || group.getStatus() == GroupStatus.ARCHIVED) {
 
@@ -218,13 +180,13 @@ public class WeeklyProgressService {
             UserEntity user) {
 
         if (group.getLeader() != null
-                && group.getLeader().getId() != null
-                && group.getLeader().getId().equals(user.getId())) {
+                && isSameUser(group.getLeader(), user)) {
             return;
         }
 
-        GroupMemberEntity member = groupMemberRepository
-                .findByGroupIdAndUserId(group.getId(), user.getId())
+        GroupMemberEntity member = careStore.getMembersOfGroup(group.getId()).stream()
+                .filter(m -> isSameUser(m.getUser(), user))
+                .findFirst()
                 .orElseThrow(() -> new AccessDeniedException(
                         "Usuário não pertence a este grupo."
                 ));
@@ -242,7 +204,7 @@ public class WeeklyProgressService {
     private WeeklyProgressResponseDTO mapToDTO(
             WeeklyProgressEntity entity) {
 
-        Long groupId = entity.getGroup().getId();
+        Long groupId = entity.getGroup() != null ? entity.getGroup().getId() : null;
 
         LocalDateTime referenceDate = entity.getCreatedAt() != null
                 ? entity.getCreatedAt()
@@ -256,23 +218,16 @@ public class WeeklyProgressService {
                 .plusDays(7)
                 .minusNanos(1);
 
-        int planned = Math.toIntExact(
-                calendarEventRepository
-                        .countByGroupIdAndEventDateTimeBetween(
-                                groupId,
-                                startPeriod,
-                                endPeriod
-                        )
-        );
+        List<CalendarEventEntity> eventsInPeriod = careStore.getEventsByGroup(groupId).stream()
+                .filter(e -> e.getEventDateTime() != null
+                        && !e.getEventDateTime().isBefore(startPeriod)
+                        && !e.getEventDateTime().isAfter(endPeriod))
+                .toList();
 
-        int completed = Math.toIntExact(
-                calendarEventRepository
-                        .countCompletedByGroupIdAndEventDateTimeBetween(
-                                groupId,
-                                startPeriod,
-                                endPeriod
-                        )
-        );
+        int planned = eventsInPeriod.size();
+        int completed = (int) eventsInPeriod.stream()
+                .filter(CalendarEventEntity::isCompleted)
+                .count();
 
         return weeklyProgressMapper.toResponseDTO(
                 entity,
@@ -282,20 +237,32 @@ public class WeeklyProgressService {
     }
 
     private GroupEntity getUserGroup(UserEntity user) {
-
-        if (user == null || user.getId() == null) {
+        if (user == null || ((user.getEmail() == null || user.getEmail().isBlank()) && user.getId() == null)) {
             throw new AccessDeniedException(
                     "Usuário não autenticado."
             );
         }
 
-        return groupRepository
-                .findByLeaderIdOrMembersUserId(
-                        user.getId(),
-                        user.getId()
-                )
+        return careStore.findGroupByUser(user)
                 .orElseThrow(() -> new AccessDeniedException(
                         "Usuário não possui nenhum grupo associado."
                 ));
+    }
+
+    private UserEntity requireAndEnsureUser(UserEntity userLogado) {
+        if (userLogado == null || ((userLogado.getEmail() == null || userLogado.getEmail().isBlank()) && userLogado.getId() == null)) {
+            throw new AccessDeniedException("Usuário não autenticado.");
+        }
+        return careStore.ensureUser(userLogado);
+    }
+
+    private boolean isSameUser(UserEntity first, UserEntity second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        if (first.getEmail() != null && second.getEmail() != null) {
+            return first.getEmail().trim().equalsIgnoreCase(second.getEmail().trim());
+        }
+        return first.getId() != null && first.getId().equals(second.getId());
     }
 }

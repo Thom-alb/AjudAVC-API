@@ -1,4 +1,3 @@
-
 package ajudavcapi.service;
 
 import java.time.LocalDateTime;
@@ -6,7 +5,6 @@ import java.util.List;
 
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import ajudavcapi.domain.dto.activitylog.ActivityLogResponseDTO;
 import ajudavcapi.domain.dto.activitylog.CreateActivityLogDTO;
@@ -14,46 +12,44 @@ import ajudavcapi.domain.entity.ActivityLogEntity;
 import ajudavcapi.domain.entity.GroupEntity;
 import ajudavcapi.domain.entity.UserEntity;
 import ajudavcapi.domain.enums.GroupStatus;
-import ajudavcapi.domain.repository.ActivityLogRepository;
-import ajudavcapi.domain.repository.GroupRepository;
 import ajudavcapi.exception.ConflictException;
+import ajudavcapi.service.store.CareStore;
 import lombok.RequiredArgsConstructor;
 
 @Service
 @RequiredArgsConstructor
 public class ActivityLogService {
 
-    private final ActivityLogRepository activityLogRepository;
-    private final GroupRepository groupRepository;
+    private final CareStore careStore;
 
-    @Transactional
     public ActivityLogResponseDTO createLog(
             CreateActivityLogDTO dto,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         ActivityLogEntity log = new ActivityLogEntity();
-
         log.setTitle(dto.title());
         log.setDescription(dto.description());
         log.setActivityDate(dto.activityDate());
         log.setCategory(dto.category());
-        log.setUser(userLogado);
+        log.setUser(managedUser);
         log.setGroup(group);
+        log.setCreatedAt(LocalDateTime.now());
 
         if (dto.status() != null && !dto.status().isBlank()) {
             log.setStatus(dto.status().toUpperCase());
+        } else {
+            log.setStatus("RECORDED");
         }
 
-        ActivityLogEntity savedLog =
-                activityLogRepository.save(log);
+        ActivityLogEntity savedLog = careStore.saveLog(group.getId(), log);
 
         return mapToDTO(savedLog);
     }
 
-    @Transactional
     public void createSystemLog(
             UserEntity user,
             GroupEntity group,
@@ -64,8 +60,9 @@ public class ActivityLogService {
 
         ensureGroupActive(group);
 
-        ActivityLogEntity log = new ActivityLogEntity();
+        UserEntity managedUser = user != null ? careStore.ensureUser(user) : null;
 
+        ActivityLogEntity log = new ActivityLogEntity();
         log.setTitle(title);
         log.setDescription(description);
         log.setActivityDate(LocalDateTime.now());
@@ -80,86 +77,82 @@ public class ActivityLogService {
                         ? "AUDIT"
                         : category.toUpperCase());
 
-        log.setUser(user);
+        log.setUser(managedUser);
         log.setGroup(group);
         log.setCreatedAt(LocalDateTime.now());
 
-        activityLogRepository.save(log);
+        careStore.saveLog(group.getId(), log);
     }
 
-    @Transactional(readOnly = true)
-    public List<ActivityLogResponseDTO> getMyLogs(
-            UserEntity userLogado) {
+    public List<ActivityLogResponseDTO> getMyLogs(UserEntity userLogado) {
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
 
-        GroupEntity group = getUserGroup(userLogado);
-
-        return activityLogRepository
-                .findByGroupIdAndUserIdOrderByCreatedAtDesc(
-                        group.getId(),
-                        userLogado.getId())
-                .stream()
+        return careStore.getLogsByGroup(group.getId()).stream()
+                .filter(log -> isSameUser(log.getUser(), managedUser))
+                .sorted((a, b) -> {
+                    LocalDateTime da = a.getCreatedAt() != null ? a.getCreatedAt() : a.getActivityDate();
+                    LocalDateTime db = b.getCreatedAt() != null ? b.getCreatedAt() : b.getActivityDate();
+                    if (da == null && db == null) return 0;
+                    if (da == null) return 1;
+                    if (db == null) return -1;
+                    return db.compareTo(da);
+                })
                 .map(this::mapToDTO)
                 .toList();
     }
 
-    @Transactional(readOnly = true)
-    public List<ActivityLogResponseDTO> getGroupLogs(
-            UserEntity userLogado) {
+    public List<ActivityLogResponseDTO> getGroupLogs(UserEntity userLogado) {
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
 
-        GroupEntity group = getUserGroup(userLogado);
-
-        return activityLogRepository
-                .findByGroupIdOrderByActivityDateDesc(group.getId())
-                .stream()
+        return careStore.getLogsByGroup(group.getId()).stream()
                 .map(this::mapToDTO)
                 .toList();
     }
 
-    @Transactional
     public ActivityLogResponseDTO updateStatus(
             Long logId,
             String newStatus,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         ActivityLogEntity log = findLogInGroup(logId, group);
 
-        requireOwnershipOrLeader(log, group, userLogado);
+        requireOwnershipOrLeader(log, group, managedUser);
         requireNotAudit(log);
 
         if (newStatus == null || newStatus.isBlank()) {
-            throw new IllegalArgumentException(
-                    "O novo status é obrigatório.");
+            throw new IllegalArgumentException("O novo status é obrigatório.");
         }
 
         log.setStatus(newStatus.trim().toUpperCase());
 
-        ActivityLogEntity updatedLog =
-                activityLogRepository.save(log);
+        ActivityLogEntity updatedLog = careStore.saveLog(group.getId(), log);
 
         return mapToDTO(updatedLog);
     }
 
-    @Transactional
     public void deleteLog(
             Long logId,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         ActivityLogEntity log = findLogInGroup(logId, group);
 
-        requireOwnershipOrLeader(log, group, userLogado);
+        requireOwnershipOrLeader(log, group, managedUser);
         requireNotAudit(log);
 
-        activityLogRepository.delete(log);
+        careStore.deleteLog(group.getId(), log.getId());
     }
 
     private void ensureGroupActive(GroupEntity group) {
-
         if (group == null
                 || group.getStatus() == GroupStatus.ARCHIVED) {
 
@@ -172,8 +165,7 @@ public class ActivityLogService {
             Long logId,
             GroupEntity group) {
 
-        ActivityLogEntity log = activityLogRepository
-                .findById(logId)
+        ActivityLogEntity log = careStore.findLogById(group.getId(), logId)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Atividade não encontrada."));
 
@@ -193,10 +185,10 @@ public class ActivityLogService {
             UserEntity user) {
 
         boolean isLeader = group.getLeader() != null
-                && group.getLeader().getId().equals(user.getId());
+                && isSameUser(group.getLeader(), user);
 
         boolean isOwner = log.getUser() != null
-                && log.getUser().getId().equals(user.getId());
+                && isSameUser(log.getUser(), user);
 
         if (!isLeader && !isOwner) {
             throw new AccessDeniedException(
@@ -205,7 +197,6 @@ public class ActivityLogService {
     }
 
     private void requireNotAudit(ActivityLogEntity log) {
-
         if ("AUDIT".equalsIgnoreCase(log.getCategory())) {
             throw new AccessDeniedException(
                     "Registros de auditoria não podem ser alterados ou excluídos.");
@@ -213,23 +204,34 @@ public class ActivityLogService {
     }
 
     private GroupEntity getUserGroup(UserEntity user) {
-
-        if (user == null || user.getId() == null) {
-            throw new AccessDeniedException(
-                    "Usuário autenticado não encontrado.");
+        if (user == null || ((user.getEmail() == null || user.getEmail().isBlank()) && user.getId() == null)) {
+            throw new AccessDeniedException("Usuário autenticado não encontrado.");
         }
 
-        return groupRepository
-                .findByLeaderIdOrMembersUserId(
-                        user.getId(),
-                        user.getId())
+        return careStore.findGroupByUser(user)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Usuário não possui nenhum grupo associado."));
     }
 
-    private ActivityLogResponseDTO mapToDTO(
-            ActivityLogEntity entity) {
+    private UserEntity requireAndEnsureUser(UserEntity userLogado) {
+        if (userLogado == null || ((userLogado.getEmail() == null || userLogado.getEmail().isBlank()) && userLogado.getId() == null)) {
+            throw new AccessDeniedException("Usuário autenticado não encontrado.");
+        }
+        return careStore.ensureUser(userLogado);
+    }
 
+    private boolean isSameUser(UserEntity first, UserEntity second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        if (first.getEmail() != null && second.getEmail() != null) {
+            return first.getEmail().trim().equalsIgnoreCase(second.getEmail().trim());
+        }
+        return first.getId() != null && first.getId().equals(second.getId());
+    }
+
+    private ActivityLogResponseDTO mapToDTO(ActivityLogEntity entity) {
+        Long groupId = entity.getGroup() != null ? entity.getGroup().getId() : null;
         return new ActivityLogResponseDTO(
                 entity.getId(),
                 entity.getTitle(),
@@ -241,6 +243,6 @@ public class ActivityLogService {
                 entity.getUser() != null
                         ? entity.getUser().getName()
                         : "Sistema",
-                entity.getGroup().getId());
+                groupId);
     }
 }

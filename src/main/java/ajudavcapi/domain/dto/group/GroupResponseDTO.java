@@ -10,7 +10,10 @@ public record GroupResponseDTO(
     String inviteCode,
     String patientName,
     Long patientId,
-    PatientResponseDTO patient
+    PatientResponseDTO patient,
+    Long leaderId,
+    Long patientUserId,
+    boolean selfManaged
 ) {
     public GroupResponseDTO(GroupEntity entity) {
         this(
@@ -19,7 +22,17 @@ public record GroupResponseDTO(
             entity.getInviteCode(),
             entity.getPatient() != null ? entity.getPatient().getName() : null,
             entity.getPatient() != null ? entity.getPatient().getId() : null,
-            PatientMapper.toResponse(entity.getPatient(), entity.getId())
+            PatientMapper.toResponse(entity.getPatient(), entity.getId()),
+            entity.getLeader() != null ? entity.getLeader().getId() : null,
+            extractPatientUserId(entity),
+            extractPatientUserId(entity) != null
         );
+    }
+
+    private static Long extractPatientUserId(GroupEntity entity) {
+        if (entity == null || entity.getPatient() == null || entity.getPatient().getUser() == null) {
+            return null;
+        }
+        return entity.getPatient().getUser().getId();
     }
 }

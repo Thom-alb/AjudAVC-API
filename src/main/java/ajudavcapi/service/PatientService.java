@@ -1,8 +1,9 @@
 package ajudavcapi.service;
 
+import java.util.concurrent.atomic.AtomicLong;
+
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import ajudavcapi.domain.dto.patient.CreatePatientDTO;
 import ajudavcapi.domain.dto.patient.PatientResponseDTO;
@@ -11,104 +12,89 @@ import ajudavcapi.domain.entity.GroupEntity;
 import ajudavcapi.domain.entity.PatientEntity;
 import ajudavcapi.domain.entity.UserEntity;
 import ajudavcapi.domain.mapper.PatientMapper;
-import ajudavcapi.domain.repository.GroupRepository;
-import ajudavcapi.domain.repository.PatientRepository;
 import ajudavcapi.exception.ConflictException;
 import ajudavcapi.exception.GroupNotFoundException;
 import ajudavcapi.exception.ResourceNotFoundException;
+import ajudavcapi.service.store.CareStore;
 
 @Service
 public class PatientService {
 
-    private final PatientRepository patientRepository;
-    private final GroupRepository groupRepository;
+    private static final AtomicLong PATIENT_ID_SEQ = new AtomicLong(1);
+    private static final AtomicLong STROKE_ID_SEQ = new AtomicLong(1);
+    private static final AtomicLong DISEASE_ID_SEQ = new AtomicLong(1);
 
-    public PatientService(
-            PatientRepository patientRepository,
-            GroupRepository groupRepository) {
+    private final CareStore careStore;
 
-        this.patientRepository = patientRepository;
-        this.groupRepository = groupRepository;
+    public PatientService(CareStore careStore) {
+        this.careStore = careStore;
     }
 
-    @Transactional
-    public PatientResponseDTO createPatient(
-            CreatePatientDTO dto,
-            UserEntity userLogado) {
-
+    public PatientResponseDTO createPatient(CreatePatientDTO dto, UserEntity userLogado) {
         GroupEntity group = findGroupByUser(userLogado);
 
         if (group.getPatient() != null) {
-            throw new ConflictException(
-                    "Este grupo já possui um paciente cadastrado.");
+            throw new ConflictException("Este grupo já possui um paciente cadastrado.");
         }
 
-        // persiste paciente + AVCs + doenças (cascade) e obtém o id
-        PatientEntity patient = patientRepository.save(PatientMapper.toEntity(dto));
-
-        // o GroupEntity é o dono da FK: grava care_groups.patient_id
+        PatientEntity patient = PatientMapper.toEntity(dto);
         group.setPatient(patient);
-        groupRepository.flush();
+        GroupEntity savedGroup = careStore.saveGroup(group);
 
-        return PatientMapper.toResponse(patient, group.getId());
+        return PatientMapper.toResponse(savedGroup.getPatient(), savedGroup.getId());
     }
 
-    @Transactional(readOnly = true)
     public PatientResponseDTO getPatientByGroup(UserEntity userLogado) {
-
         GroupEntity group = findGroupByUser(userLogado);
-
         PatientEntity patient = group.getPatient();
 
         if (patient == null) {
-            throw new ResourceNotFoundException(
-                    "Nenhum paciente cadastrado para este grupo.");
+            throw new ResourceNotFoundException("Nenhum paciente cadastrado para este grupo.");
         }
 
         return PatientMapper.toResponse(patient, group.getId());
     }
 
-    @Transactional
-    public PatientResponseDTO updatePatient(
-            Long id,
-            UpdatePatientDTO dto,
-            UserEntity userLogado) {
-
+    public PatientResponseDTO updatePatient(Long id, UpdatePatientDTO dto, UserEntity userLogado) {
         GroupEntity group = findGroupByUser(userLogado);
+        PatientEntity patient = group.getPatient();
 
-        PatientEntity patient = patientRepository.findById(id)
-                .orElseThrow(() -> new ResourceNotFoundException(
-                        "Paciente não encontrado com o ID fornecido."));
-
-        if (group.getPatient() == null || !group.getPatient().getId().equals(patient.getId())) {
-            throw new AccessDeniedException(
-                    "Você não tem permissão para alterar este paciente.");
+        if (patient == null || patient.getId() == null || !patient.getId().equals(id)) {
+            throw new ResourceNotFoundException("Paciente não encontrado com o ID fornecido.");
         }
 
         PatientMapper.applyUpdate(patient, dto);
+        GroupEntity savedGroup = careStore.saveGroup(group);
 
-        patientRepository.flush(); // INSERT/UPDATE/DELETE de AVCs e doenças
-
-        return PatientMapper.toResponse(patient, group.getId());
+        return PatientMapper.toResponse(savedGroup.getPatient(), savedGroup.getId());
     }
 
-    /**
-     * SEMPRE recarrega o grupo dentro da transação atual.
-     *
-     * Antes: usava userLogado.getGroup(). O userLogado vem do SecurityFilter, que
-     * o carrega fora de transação (open-in-view=false); seu "group" é um proxy
-     * LAZY desanexado, e qualquer acesso (ex.: group.getPatient()) lança
-     * LazyInitializationException -> HTTP 500.
-     */
     private GroupEntity findGroupByUser(UserEntity userLogado) {
-
-        if (userLogado == null || userLogado.getId() == null) {
+        if (userLogado == null) {
             throw new AccessDeniedException("Usuário autenticado não identificado.");
         }
 
-        return groupRepository
-                .findByLeaderIdOrMembersUserId(userLogado.getId(), userLogado.getId())
-                .orElseThrow(() -> new GroupNotFoundException(
-                        "Usuário não está vinculado a um grupo."));
+        return careStore.findGroupByUser(userLogado)
+                .orElseThrow(() -> new GroupNotFoundException("Usuário não está vinculado a um grupo."));
+    }
+
+    private void assignIdsIfMissing(PatientEntity patient) {
+        if (patient.getId() == null) {
+            patient.setId(PATIENT_ID_SEQ.getAndIncrement());
+        }
+        if (patient.getStrokes() != null) {
+            patient.getStrokes().forEach(s -> {
+                if (s.getId() == null) {
+                    s.setId(STROKE_ID_SEQ.getAndIncrement());
+                }
+            });
+        }
+        if (patient.getDiseases() != null) {
+            patient.getDiseases().forEach(d -> {
+                if (d.getId() == null) {
+                    d.setId(DISEASE_ID_SEQ.getAndIncrement());
+                }
+            });
+        }
     }
 }

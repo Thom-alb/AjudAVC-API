@@ -1,64 +1,56 @@
-
 package ajudavcapi.service;
 
 import java.util.List;
 
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
-import ajudavcapi.domain.dto.calendarEvent.CreateCalendarEventDTO;
 import ajudavcapi.domain.dto.calendarEvent.CalendarEventResponseDTO;
+import ajudavcapi.domain.dto.calendarEvent.CreateCalendarEventDTO;
 import ajudavcapi.domain.entity.CalendarEventEntity;
 import ajudavcapi.domain.entity.GroupEntity;
 import ajudavcapi.domain.entity.GroupMemberEntity;
 import ajudavcapi.domain.entity.UserEntity;
 import ajudavcapi.domain.enums.GroupRole;
 import ajudavcapi.domain.enums.GroupStatus;
-import ajudavcapi.domain.repository.CalendarEventRepository;
-import ajudavcapi.domain.repository.GroupMemberRepository;
-import ajudavcapi.domain.repository.GroupRepository;
 import ajudavcapi.exception.ConflictException;
+import ajudavcapi.service.store.CareStore;
 import lombok.RequiredArgsConstructor;
 
 @Service
 @RequiredArgsConstructor
 public class CalendarEventService {
 
-    private final CalendarEventRepository calendarEventRepository;
-    private final GroupRepository groupRepository;
-    private final GroupMemberRepository groupMemberRepository;
+    private final CareStore careStore;
     private final ActivityLogService activityLogService;
 
-    @Transactional
     public CalendarEventResponseDTO createEvent(
             CreateCalendarEventDTO dto,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
-        requireRoutinePermission(group, userLogado);
+        requireRoutinePermission(group, managedUser);
 
         CalendarEventEntity event = new CalendarEventEntity();
-
         event.setTitle(dto.title().trim());
         event.setDescription(dto.description());
         event.setEventDateTime(dto.eventDateTime());
         event.setEventCategory(dto.eventCategory().trim());
         event.setCompleted(false);
-        event.setCreatedBy(userLogado);
+        event.setCreatedBy(managedUser);
         event.setAssignedUser(
                 Boolean.FALSE.equals(dto.assignToCreator())
                         ? null
-                        : userLogado);
+                        : managedUser);
         event.setGroup(group);
 
-        CalendarEventEntity savedEvent =
-                calendarEventRepository.save(event);
+        CalendarEventEntity savedEvent = careStore.saveEvent(group.getId(), event);
 
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 "Atividade criada: " + savedEvent.getTitle(),
                 "A atividade " + savedEvent.getTitle()
@@ -69,25 +61,21 @@ public class CalendarEventService {
         return mapToDTO(savedEvent);
     }
 
-    @Transactional(readOnly = true)
-    public List<CalendarEventResponseDTO> getGroupEvents(
-            UserEntity userLogado) {
+    public List<CalendarEventResponseDTO> getGroupEvents(UserEntity userLogado) {
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
 
-        GroupEntity group = getUserGroup(userLogado);
-
-        return calendarEventRepository
-                .findByGroupIdOrderByEventDateTimeAsc(group.getId())
-                .stream()
+        return careStore.getEventsByGroup(group.getId()).stream()
                 .map(this::mapToDTO)
                 .toList();
     }
 
-    @Transactional
     public CalendarEventResponseDTO assignEvent(
             Long eventId,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         CalendarEventEntity event = findEventInGroup(eventId, group);
@@ -97,16 +85,15 @@ public class CalendarEventService {
                     "Esta atividade já possui um responsável.");
         }
 
-        event.setAssignedUser(userLogado);
+        event.setAssignedUser(managedUser);
 
-        CalendarEventEntity updated =
-                calendarEventRepository.save(event);
+        CalendarEventEntity updated = careStore.saveEvent(group.getId(), event);
 
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 "Tarefa assumida: " + event.getTitle(),
-                "O cuidador " + userLogado.getName()
+                "O cuidador " + managedUser.getName()
                         + " assumiu a atividade " + event.getTitle() + ".",
                 "ASSIGN",
                 "AUDIT");
@@ -114,25 +101,24 @@ public class CalendarEventService {
         return mapToDTO(updated);
     }
 
-    @Transactional
     public CalendarEventResponseDTO toggleEventCompletion(
             Long eventId,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         CalendarEventEntity event = findEventInGroup(eventId, group);
 
-        requireRoutinePermission(group, userLogado);
+        requireRoutinePermission(group, managedUser);
 
         event.setCompleted(!event.isCompleted());
 
-        CalendarEventEntity updatedEvent =
-                calendarEventRepository.save(event);
+        CalendarEventEntity updatedEvent = careStore.saveEvent(group.getId(), event);
 
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 "Status alterado: " + event.getTitle(),
                 "A atividade " + event.getTitle()
@@ -144,20 +130,20 @@ public class CalendarEventService {
         return mapToDTO(updatedEvent);
     }
 
-    @Transactional
     public void deleteEvent(
             Long eventId,
             UserEntity userLogado) {
 
-        GroupEntity group = getUserGroup(userLogado);
+        UserEntity managedUser = requireAndEnsureUser(userLogado);
+        GroupEntity group = getUserGroup(managedUser);
         ensureGroupActive(group);
 
         CalendarEventEntity event = findEventInGroup(eventId, group);
 
-        requireRoutinePermission(group, userLogado);
+        requireRoutinePermission(group, managedUser);
 
         activityLogService.createSystemLog(
-                userLogado,
+                managedUser,
                 group,
                 "Atividade excluída: " + event.getTitle(),
                 "A atividade " + event.getTitle()
@@ -165,11 +151,10 @@ public class CalendarEventService {
                 "DELETE",
                 "AUDIT");
 
-        calendarEventRepository.delete(event);
+        careStore.deleteEvent(group.getId(), event.getId());
     }
 
     private void ensureGroupActive(GroupEntity group) {
-
         if (group == null
                 || group.getStatus() == GroupStatus.ARCHIVED) {
 
@@ -202,16 +187,16 @@ public class CalendarEventService {
             UserEntity user) {
 
         return group.getLeader() != null
-                && user.getId() != null
-                && group.getLeader().getId().equals(user.getId());
+                && isSameUser(group.getLeader(), user);
     }
 
     private GroupMemberEntity getGroupMember(
             GroupEntity group,
             UserEntity user) {
 
-        return groupMemberRepository
-                .findByGroupIdAndUserId(group.getId(), user.getId())
+        return careStore.getMembersOfGroup(group.getId()).stream()
+                .filter(m -> isSameUser(m.getUser(), user))
+                .findFirst()
                 .orElseThrow(() -> new AccessDeniedException(
                         "Usuário não possui vínculo com este grupo."));
     }
@@ -220,8 +205,7 @@ public class CalendarEventService {
             Long eventId,
             GroupEntity group) {
 
-        CalendarEventEntity event = calendarEventRepository
-                .findById(eventId)
+        CalendarEventEntity event = careStore.findEventById(group.getId(), eventId)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Evento não encontrado."));
 
@@ -236,22 +220,34 @@ public class CalendarEventService {
     }
 
     private GroupEntity getUserGroup(UserEntity user) {
-
-        if (user == null || user.getId() == null) {
+        if (user == null || ((user.getEmail() == null || user.getEmail().isBlank()) && user.getId() == null)) {
             throw new AccessDeniedException(
                     "Usuário autenticado não encontrado.");
         }
 
-        return groupRepository
-                .findByLeaderIdOrMembersUserId(
-                        user.getId(), user.getId())
+        return careStore.findGroupByUser(user)
                 .orElseThrow(() -> new IllegalArgumentException(
                         "Usuário não possui nenhum grupo associado."));
     }
 
-    private CalendarEventResponseDTO mapToDTO(
-            CalendarEventEntity entity) {
+    private UserEntity requireAndEnsureUser(UserEntity userLogado) {
+        if (userLogado == null || ((userLogado.getEmail() == null || userLogado.getEmail().isBlank()) && userLogado.getId() == null)) {
+            throw new AccessDeniedException("Usuário autenticado não encontrado.");
+        }
+        return careStore.ensureUser(userLogado);
+    }
 
+    private boolean isSameUser(UserEntity first, UserEntity second) {
+        if (first == null || second == null) {
+            return false;
+        }
+        if (first.getEmail() != null && second.getEmail() != null) {
+            return first.getEmail().trim().equalsIgnoreCase(second.getEmail().trim());
+        }
+        return first.getId() != null && first.getId().equals(second.getId());
+    }
+
+    private CalendarEventResponseDTO mapToDTO(CalendarEventEntity entity) {
         return new CalendarEventResponseDTO(
                 entity.getId(),
                 entity.getTitle(),

@@ -4,73 +4,69 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
-
-import org.hibernate.Hibernate;
+import java.util.Objects;
 
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 
-import jakarta.persistence.CascadeType;
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.FetchType;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.OneToMany;
-import jakarta.persistence.OneToOne;
-import jakarta.persistence.PrePersist;
-import jakarta.persistence.Table;
 import lombok.AllArgsConstructor;
 import lombok.Getter;
 import lombok.NoArgsConstructor;
 import lombok.Setter;
 
-@Entity
-@Table(name = "patients")
 @Getter
 @Setter
 @NoArgsConstructor
 @AllArgsConstructor
 public class PatientEntity {
 
-    @Id
-    @GeneratedValue(strategy = GenerationType.IDENTITY)
     private Long id;
-
-    @Column(name = "name", nullable = false)
     private String name;
-
-    @Column(name = "birth_date")
     private LocalDate birthDate;
-
-    @Column(name = "important_description", columnDefinition = "TEXT")
     private String importantDescription;
 
-    /*
-     * Lado "dono" da FK é StrokeEntity.patient / DiseaseEntity.patient.
-     * cascade ALL + orphanRemoval: salvar o paciente salva AVCs e doenças;
-     * remover da lista apaga a linha.
-     */
-    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<StrokeEntity> strokes = new ArrayList<>();
-
-    @OneToMany(mappedBy = "patient", cascade = CascadeType.ALL, orphanRemoval = true)
     private List<DiseaseEntity> diseases = new ArrayList<>();
 
-    /*
-     * Lado INVERSO do vínculo (a coluna care_groups.patient_id pertence ao
-     * GroupEntity). Nunca é gravado por aqui; GroupEntity#setPatient mantém os
-     * dois lados sincronizados.
-     */
     @JsonIgnore
-    @OneToOne(mappedBy = "patient", fetch = FetchType.LAZY)
     private GroupEntity group;
 
-    @Column(name = "created_at", updatable = false)
-    private LocalDateTime createdAt;
+    @JsonProperty("groupId")
+    public Long getGroupId() {
+        return this.group != null ? this.group.getId() : null;
+    }
 
-    @PrePersist
-    protected void onCreate() {
+    @JsonProperty("groupId")
+    public void setGroupId(Long groupId) {
+        if (groupId != null) {
+            if (this.group == null) {
+                this.group = new GroupEntity();
+            }
+            this.group.setId(groupId);
+        }
+    }
+
+    @JsonIgnore
+    private UserEntity user;
+
+    @JsonProperty("userId")
+    public Long getUserId() {
+        return this.user != null ? this.user.getId() : null;
+    }
+
+    @JsonProperty("userId")
+    public void setUserId(Long userId) {
+        if (userId != null) {
+            if (this.user == null) {
+                this.user = new UserEntity();
+            }
+            this.user.setId(userId);
+        }
+    }
+
+    private LocalDateTime createdAt = LocalDateTime.now();
+
+    public void ensureCreatedAt() {
         if (this.createdAt == null) {
             this.createdAt = LocalDateTime.now();
         }
@@ -86,7 +82,6 @@ public class PatientEntity {
                     "Este AVC já está associado a outro paciente.");
         }
 
-        // Comparação por identidade: instâncias novas (id == null) são distintas.
         boolean alreadyAdded = strokes.stream().anyMatch(existing -> existing == stroke);
 
         if (!alreadyAdded) {
@@ -101,9 +96,8 @@ public class PatientEntity {
             return;
         }
 
-        // Com orphanRemoval, basta retirar da coleção; não zeramos patient
-        // (a coluna é NOT NULL e a entidade será excluída no flush).
         strokes.removeIf(existing -> existing == stroke);
+        stroke.setPatient(null);
     }
 
     public void addDisease(DiseaseEntity disease) {
@@ -131,6 +125,7 @@ public class PatientEntity {
         }
 
         diseases.removeIf(existing -> existing == disease);
+        disease.setPatient(null);
     }
 
     @Override
@@ -138,19 +133,15 @@ public class PatientEntity {
         if (this == o) {
             return true;
         }
-        if (o == null) {
+        if (o == null || getClass() != o.getClass()) {
             return false;
         }
-        Class<?> thisClass = Hibernate.getClass(this);
-        Class<?> otherClass = Hibernate.getClass(o);
-        if (thisClass != otherClass) {
-            return false;
-        }
-        return id != null && id.equals(((PatientEntity) o).getId());
+        PatientEntity that = (PatientEntity) o;
+        return id != null && Objects.equals(id, that.id);
     }
 
     @Override
     public int hashCode() {
-        return Hibernate.getClass(this).hashCode();
+        return getClass().hashCode();
     }
 }
